@@ -88,6 +88,10 @@ def remaining_to_receive(total_sum: int, total_received: int, total_expenses: in
 ) = range(22)
 MARK_DAY_VALUE, MARK_DAY_CONFIRM = range(22, 24)
 ADD_W_TGID, BRIGADE_NAME, BROADCAST_TEXT, OP_EDIT_AMOUNT, EDIT_W_TGID, BRIGADE_TYPE = range(24, 30)
+# Отдельный диалог добавления доступа: отмена обрабатывается ConversationHandler,
+# а не разрозненными флагами в общем обработчике сообщений.
+(UACCESS_ID, UACCESS_SELECT, UACCESS_NEW_NAME, UACCESS_NEW_RATE,
+ UACCESS_NEW_PERCENT, UACCESS_MANAGER_NAME) = range(30, 36)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -181,6 +185,11 @@ async def init_db():
                 added_by INTEGER,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY(user_id, brigade_id)
+            );
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                user_id INTEGER PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
         """)
         # Миграция user_access: раньше один Telegram ID мог состоять только в одной бригаде.
@@ -1393,21 +1402,23 @@ async def users_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("Нет доступа", show_alert=True)
         return
     await q.answer()
-    if q.data == "usr_add":
-        context.user_data["user_access_add_brigade"] = get_user_brigade_id(uid, context)
-        await q.message.reply_text(
-            "Введите Telegram ID нового пользователя.\n"
-            "Человек должен сначала написать боту /start, чтобы узнать свой ID.",
-            reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True)
-        )
-        context.user_data["awaiting_user_access_id"] = True
-        return
     if q.data == "usr_list":
         bid = get_user_brigade_id(uid, context)
         async with aiosqlite.connect(DB_PATH) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                "SELECT user_id, role, MAX(is_active) AS is_active FROM user_access GROUP BY user_id, role ORDER BY is_active DESC, user_id"
+                "SELECT user_id, role, is_active, display_name FROM ("
+                " SELECT ua.user_id AS user_id, ua.role AS role, MAX(ua.is_active) AS is_active, "
+                "        COALESCE(up.display_name, CAST(ua.user_id AS TEXT)) AS display_name "
+                " FROM user_access ua LEFT JOIN user_profiles up ON up.user_id=ua.user_id "
+                " GROUP BY ua.user_id, ua.role, up.display_name "
+                " UNION ALL "
+                " SELECT w.telegram_id AS user_id, 'worker' AS role, MAX(w.is_active) AS is_active, "
+                "        COALESCE(up.display_name, MIN(w.name)) AS display_name "
+                " FROM workers w LEFT JOIN user_profiles up ON up.user_id=w.telegram_id "
+                " WHERE w.telegram_id IS NOT NULL "
+                " GROUP BY w.telegram_id, up.display_name "
+                ") ORDER BY is_active DESC, user_id"
             ) as cur:
                 rows = await cur.fetchall()
         if not rows:
@@ -1416,14 +1427,30 @@ async def users_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons = []
         lines = ["<b>Пользователи бригады:</b>"]
         for row in rows:
-            role_name = "Бригадир" if row["role"] == "manager" else "Пользователь"
+            role_name = "Бригадир" if row["role"] == "manager" else ("Работник" if row["role"] == "worker" else "Пользователь")
             status = "✅" if row["is_active"] else "⛔"
-            lines.append(f"{status} <code>{row['user_id']}</code> — {role_name}")
+            display_name = row["display_name"] or "Имя не указано"
+            lines.append(f"{status} <b>{escape(display_name)}</b> — <code>{row['user_id']}</code> — {role_name}")
+            buttons.append([InlineKeyboardButton(f"✏️ Имя: {display_name[:30]}", callback_data=f"usr_name_{row['user_id']}")])
             if row["is_active"]:
-                buttons.append([InlineKeyboardButton(f"⛔ Отключить {row['user_id']}", callback_data=f"usr_off_{row['user_id']}")])
+                buttons.append([InlineKeyboardButton(f"⛔ Отключить {display_name[:20]}", callback_data=f"usr_off_{row['user_id']}")])
             else:
-                buttons.append([InlineKeyboardButton(f"✅ Вернуть {row['user_id']}", callback_data=f"usr_on_{row['user_id']}")])
+                buttons.append([InlineKeyboardButton(f"✅ Вернуть {display_name[:20]}", callback_data=f"usr_on_{row['user_id']}")])
         await q.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML")
+        return
+    if q.data.startswith("usr_name_"):
+        try:
+            target_id = int(q.data.rsplit("_", 1)[1])
+        except ValueError:
+            await q.message.reply_text("Не удалось определить пользователя.")
+            return
+        context.user_data["pending_user_name_id"] = target_id
+        context.user_data["awaiting_user_access_name"] = True
+        await q.message.reply_text(
+            f"Введите понятное имя для пользователя с Telegram ID <code>{target_id}</code>.",
+            parse_mode="HTML",
+            reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True)
+        )
         return
     if q.data.startswith(("usr_off_", "usr_on_")):
         enable = q.data.startswith("usr_on_")
@@ -1438,8 +1465,13 @@ async def users_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with aiosqlite.connect(DB_PATH) as db:
             async with db.execute("SELECT DISTINCT role FROM user_access WHERE user_id=?", (target_id,)) as cur:
                 target_roles = [r[0] for r in await cur.fetchall()]
+            async with db.execute("SELECT 1 FROM workers WHERE telegram_id=? LIMIT 1", (target_id,)) as cur:
+                linked_worker = await cur.fetchone()
             if "manager" in target_roles:
                 await db.execute("UPDATE user_access SET is_active=? WHERE user_id=?", (1 if enable else 0, target_id))
+            elif linked_worker:
+                # Для работника доступ включается/отключается сразу во всех бригадах.
+                await db.execute("UPDATE workers SET is_active=? WHERE telegram_id=?", (1 if enable else 0, target_id))
             else:
                 await db.execute("UPDATE user_access SET is_active=? WHERE user_id=? AND brigade_id=?", (1 if enable else 0, target_id, bid))
             await db.commit()
@@ -1463,7 +1495,16 @@ async def users_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if target_id in SUPER_ADMIN_IDS:
             await q.message.reply_text("Главного администратора нельзя добавить как обычного пользователя.")
             return
+        display_name = (context.user_data.get("pending_user_access_name") or "").strip()
+        if not display_name:
+            await q.message.reply_text("Имя пользователя не указано. Начните добавление заново.")
+            return
         async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "INSERT INTO user_profiles(user_id,display_name,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, updated_at=excluded.updated_at",
+                (target_id, display_name, korea_timestamp())
+            )
             async with db.execute("SELECT role FROM user_access WHERE user_id=? AND brigade_id=?", (target_id, bid)) as cur:
                 existing_access = await cur.fetchone()
             if existing_access and not is_super(uid) and existing_access[0] == "manager":
@@ -1486,37 +1527,349 @@ async def users_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for target_bid in target_brigades:
             USER_ACCESS_CACHE[target_id]["brigades"][int(target_bid)] = {"role": role, "is_active": True}
         context.user_data.pop("pending_user_access_id", None)
+        context.user_data.pop("pending_user_access_name", None)
         context.user_data.pop("awaiting_user_access_id", None)
+        context.user_data.pop("awaiting_user_access_name", None)
         context.user_data.pop("user_access_add_brigade", None)
         role_label = "Бригадир" if role == "manager" else "Пользователь"
         await q.message.reply_text(
-            f"✅ Пользователь <code>{target_id}</code> добавлен.\nРоль: <b>{role_label}</b>",
+            f"✅ Пользователь <b>{escape(display_name)}</b> (<code>{target_id}</code>) добавлен.\nРоль: <b>{role_label}</b>",
             parse_mode="HTML", reply_markup=main_keyboard(uid)
         )
 
 
 async def users_id_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.user_data.get("awaiting_user_access_id"):
+    """Изменение отображаемого имени уже добавленного пользователя."""
+    text_value = (update.message.text or "").strip()
+    uid = update.effective_user.id
+    if not context.user_data.get("awaiting_user_access_name"):
         return
-    if update.message.text == "❌ Отмена":
-        context.user_data.pop("awaiting_user_access_id", None)
-        context.user_data.pop("user_access_add_brigade", None)
-        await update.message.reply_text("Добавление отменено.", reply_markup=main_keyboard(update.effective_user.id))
+    if text_value == "❌ Отмена":
+        context.user_data.pop("awaiting_user_access_name", None)
+        context.user_data.pop("pending_user_name_id", None)
+        await update.message.reply_text("Изменение имени отменено.", reply_markup=main_keyboard(uid))
         return
+    display_name = text_value
+    if not display_name or len(display_name) > 60:
+        await update.message.reply_text("Введите имя длиной от 1 до 60 символов.")
+        return
+    edit_target = context.user_data.pop("pending_user_name_id", None)
+    if edit_target is None:
+        context.user_data.pop("awaiting_user_access_name", None)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO user_profiles(user_id,display_name,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, updated_at=excluded.updated_at",
+            (int(edit_target), display_name, korea_timestamp())
+        )
+        await db.commit()
+    context.user_data.pop("awaiting_user_access_name", None)
+    await update.message.reply_text(
+        f"Имя пользователя <b>{escape(display_name)}</b> сохранено.",
+        parse_mode="HTML", reply_markup=main_keyboard(uid)
+    )
+
+
+async def users_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Начинает добавление Telegram ID и его привязку к работнику/бригадиру."""
+    q = update.callback_query
+    if not is_super(q.from_user.id):
+        await q.answer("Добавлять пользователей может только главный администратор", show_alert=True)
+        return ConversationHandler.END
+    await q.answer()
+    for key in list(context.user_data.keys()):
+        if key.startswith("uaccess_") or key in ("pending_user_access_id", "pending_user_access_name"):
+            context.user_data.pop(key, None)
+    await q.message.reply_text(
+        "Введите Telegram ID. После этого можно будет выбрать работника из списка "
+        "или создать новую карточку прямо здесь.\n\nДля отмены нажмите «❌ Отмена».",
+        reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True)
+    )
+    return UACCESS_ID
+
+
+async def users_add_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer("Добавление отменено")
+    for key in list(context.user_data.keys()):
+        if key.startswith("uaccess_") or key in ("pending_user_access_id", "pending_user_access_name"):
+            context.user_data.pop(key, None)
     try:
-        target_id = int(update.message.text.strip())
+        await q.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await q.message.reply_text("Добавление пользователя отменено.", reply_markup=main_keyboard(q.from_user.id))
+    return ConversationHandler.END
+
+
+async def users_add_id_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or "").strip()
+    if raw == "❌ Отмена":
+        return await cancel(update, context)
+    try:
+        target_id = int(raw)
         if target_id <= 0:
             raise ValueError
     except ValueError:
-        await update.message.reply_text("Нужен числовой Telegram ID. Попробуйте ещё раз.")
-        return
+        await update.message.reply_text("Нужен числовой Telegram ID. Попробуйте ещё раз или нажмите «❌ Отмена».")
+        return UACCESS_ID
     if target_id in SUPER_ADMIN_IDS:
-        await update.message.reply_text("Этот ID уже является главным администратором.")
-        return
-    context.user_data["pending_user_access_id"] = target_id
-    context.user_data["awaiting_user_access_id"] = False
-    rows = [[InlineKeyboardButton("🛠 Бригадир (доступ ко всем бригадам)", callback_data="usr_role_manager")]]
-    await update.message.reply_text("Назначить бригадиром? Работников добавляйте через раздел «Работники».", reply_markup=InlineKeyboardMarkup(rows))
+        await update.message.reply_text("Этот ID уже является главным администратором. Введите другой ID.")
+        return UACCESS_ID
+    # Не допускаем привязку одного аккаунта к двум разным карточкам работников.
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT DISTINCT name FROM workers WHERE telegram_id=? AND is_active=1", (target_id,)) as cur:
+            linked = [r[0] for r in await cur.fetchall()]
+        async with db.execute("SELECT 1 FROM user_access WHERE user_id=? AND role='manager' AND is_active=1 LIMIT 1", (target_id,)) as cur:
+            is_manager = await cur.fetchone()
+    if linked:
+        await update.message.reply_text(f"Этот ID уже привязан к работнику: {', '.join(linked)}. Сначала проверьте список пользователей.")
+        return UACCESS_ID
+    if is_manager:
+        await update.message.reply_text("Этот ID уже имеет права бригадира.")
+        return UACCESS_ID
+    context.user_data["uaccess_target_id"] = target_id
+    bid = get_user_brigade_id(update.effective_user.id, context)
+    workers = await get_workers(bid, active_only=True)
+    buttons = [[InlineKeyboardButton(f"{w['name']} · {w['daily_rate']:,} ₩", callback_data=f"usrbind_{w['id']}")] for w in workers]
+    buttons.append([InlineKeyboardButton("➕ Создать работника и привязать ID", callback_data="usrnew")])
+    buttons.append([InlineKeyboardButton("🛠 Добавить как бригадира", callback_data="usrmanager")])
+    buttons.append([InlineKeyboardButton("❌ Отмена", callback_data="usradd_cancel")])
+    await update.message.reply_text(
+        f"Telegram ID: <code>{target_id}</code>\n\n"
+        "Кого привязать к этому ID? Выберите существующего работника, создайте новую карточку "
+        "или назначьте бригадиром.",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons)
+    )
+    return UACCESS_SELECT
+
+
+async def users_add_select_worker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not is_super(q.from_user.id):
+        await q.answer("Нет доступа", show_alert=True)
+        return ConversationHandler.END
+    try:
+        wid = int(q.data.split("_", 1)[1])
+    except (ValueError, IndexError):
+        await q.message.reply_text("Не удалось определить работника.")
+        return UACCESS_SELECT
+    target_id = context.user_data.get("uaccess_target_id")
+    if not target_id:
+        await q.message.reply_text("Сессия добавления устарела. Начните заново.")
+        return ConversationHandler.END
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT name FROM workers WHERE id=? AND is_active=1", (wid,)) as cur:
+            row = await cur.fetchone()
+        if not row:
+            await q.message.reply_text("Работник не найден или уже отключён.")
+            return UACCESS_SELECT
+        worker_name = row[0]
+        async with db.execute("SELECT DISTINCT name FROM workers WHERE telegram_id=? AND is_active=1", (target_id,)) as cur:
+            linked_names = [r[0] for r in await cur.fetchall()]
+        if linked_names and worker_name not in linked_names:
+            await q.message.reply_text(f"Этот ID уже привязан к другому работнику: {', '.join(linked_names)}.")
+            return UACCESS_SELECT
+        await db.execute("UPDATE workers SET telegram_id=? WHERE name=?", (target_id, worker_name))
+        await db.execute(
+            "INSERT INTO user_profiles(user_id,display_name,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, updated_at=excluded.updated_at",
+            (target_id, worker_name, korea_timestamp())
+        )
+        await db.execute(
+            "INSERT INTO audit_logs (brigade_id,object_id,user_id,user_name,action,details,created_at) "
+            "VALUES (?,NULL,?,?, 'Привязка Telegram к работнику', ?, ?)",
+            (get_user_brigade_id(q.from_user.id, context), q.from_user.id, q.from_user.full_name,
+             f"Работнику {worker_name} привязан Telegram ID {target_id}", korea_timestamp())
+        )
+        await db.commit()
+    try:
+        await context.bot.send_message(target_id, f"Вас привязали к карточке работника «{worker_name}». Напишите /start, чтобы открыть личную статистику и получать уведомления.")
+        delivery = "Сообщение отправлено."
+    except Exception:
+        delivery = "Попросите работника первым написать боту /start — иначе Telegram не доставит уведомления."
+    for key in list(context.user_data.keys()):
+        if key.startswith("uaccess_"):
+            context.user_data.pop(key, None)
+    await q.message.reply_text(
+        f"✅ ID <code>{target_id}</code> привязан к работнику <b>{escape(worker_name)}</b>.\n{delivery}",
+        parse_mode="HTML", reply_markup=main_keyboard(q.from_user.id)
+    )
+    return ConversationHandler.END
+
+
+async def users_add_new_worker_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    await q.message.reply_text(
+        "Введите имя нового работника. Карточка будет создана во всех бригадах, "
+        "а указанный Telegram ID сразу привяжется к ней.\nДля отмены нажмите «❌ Отмена».",
+        reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True)
+    )
+    return UACCESS_NEW_NAME
+
+
+async def users_add_new_worker_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    name = (update.message.text or "").strip()
+    if name == "❌ Отмена":
+        return await cancel(update, context)
+    if not name or len(name) > 60:
+        await update.message.reply_text("Введите имя длиной от 1 до 60 символов.")
+        return UACCESS_NEW_NAME
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT 1 FROM workers WHERE name=? AND is_active=1 LIMIT 1", (name,)) as cur:
+            exists = await cur.fetchone()
+    if exists:
+        bid = get_user_brigade_id(update.effective_user.id, context)
+        workers = await get_workers(bid, active_only=True)
+        buttons = [[InlineKeyboardButton(f"{w['name']} · {w['daily_rate']:,} ₩", callback_data=f"usrbind_{w['id']}")] for w in workers]
+        buttons.append([InlineKeyboardButton("❌ Отмена", callback_data="usradd_cancel")])
+        await update.message.reply_text(
+            "Работник с таким именем уже существует. Выберите его из списка, чтобы не создавать дубликат:",
+            reply_markup=InlineKeyboardMarkup(buttons)
+        )
+        return UACCESS_SELECT
+    context.user_data["uaccess_new_name"] = name
+    await update.message.reply_text("Введите дневную ставку в вонах (целое число, например 170000):")
+    return UACCESS_NEW_RATE
+
+
+async def users_add_new_worker_rate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or "").strip()
+    if raw == "❌ Отмена":
+        return await cancel(update, context)
+    try:
+        rate = int(raw.replace(",", "").replace(" ", ""))
+        if rate < 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("Введите целое число 0 или больше.")
+        return UACCESS_NEW_RATE
+    context.user_data["uaccess_new_rate"] = rate
+    await update.message.reply_text("Процент от прибыли (0, если не предусмотрен):")
+    return UACCESS_NEW_PERCENT
+
+
+async def users_add_new_worker_percent(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or "").strip()
+    if raw == "❌ Отмена":
+        return await cancel(update, context)
+    try:
+        pct = float(raw.replace(",", "."))
+        if not 0 <= pct <= 100:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("Введите число от 0 до 100.")
+        return UACCESS_NEW_PERCENT
+    target_id = context.user_data.get("uaccess_target_id")
+    name = context.user_data.get("uaccess_new_name")
+    rate = context.user_data.get("uaccess_new_rate")
+    if not target_id or not name or rate is None:
+        await update.message.reply_text("Данные добавления потеряны. Начните заново через раздел «Пользователи».")
+        return ConversationHandler.END
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT DISTINCT name FROM workers WHERE telegram_id=? AND is_active=1", (target_id,)) as cur:
+            linked = [r[0] for r in await cur.fetchall()]
+        if linked:
+            await update.message.reply_text(f"Этот ID уже привязан к работнику: {', '.join(linked)}.")
+            return ConversationHandler.END
+        async with db.execute("SELECT id FROM brigades ORDER BY id") as cur:
+            brigade_ids = [int(r[0]) for r in await cur.fetchall()]
+        for bid in brigade_ids:
+            await db.execute(
+                "INSERT INTO workers(brigade_id,name,daily_rate,percent,is_active,telegram_id) VALUES(?,?,?,?,1,?)",
+                (bid, name, rate, pct, target_id)
+            )
+        await db.execute(
+            "INSERT INTO user_profiles(user_id,display_name,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, updated_at=excluded.updated_at",
+            (target_id, name, korea_timestamp())
+        )
+        await db.execute(
+            "INSERT INTO audit_logs (brigade_id,object_id,user_id,user_name,action,details,created_at) "
+            "VALUES (?,NULL,?,?, 'Добавление работника и привязка Telegram', ?, ?)",
+            (get_user_brigade_id(update.effective_user.id, context), update.effective_user.id,
+             update.effective_user.full_name, f"Работник {name}; ставка {rate}; доля {pct:g}%; Telegram ID {target_id}", korea_timestamp())
+        )
+        await db.commit()
+    try:
+        await context.bot.send_message(target_id, f"Вас добавили в систему учёта как работника «{name}». Напишите /start, чтобы открыть личную статистику и получать уведомления.")
+        delivery = "Сообщение отправлено."
+    except Exception:
+        delivery = "Попросите работника первым написать боту /start, чтобы активировать личный кабинет и уведомления."
+    for key in list(context.user_data.keys()):
+        if key.startswith("uaccess_"):
+            context.user_data.pop(key, None)
+    await update.message.reply_text(
+        f"✅ Работник <b>{escape(name)}</b> создан во всех бригадах.\nСтавка: {rate:,} ₩/день; доля: {pct:g}%.\nTelegram ID: <code>{target_id}</code>.\n{delivery}",
+        parse_mode="HTML", reply_markup=main_keyboard(update.effective_user.id)
+    )
+    return ConversationHandler.END
+
+
+async def users_add_manager_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    await q.message.reply_text(
+        "Введите имя или обозначение бригадира. Доступ будет предоставлен ко всем бригадам.",
+        reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True)
+    )
+    return UACCESS_MANAGER_NAME
+
+
+async def users_add_manager_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    name = (update.message.text or "").strip()
+    if name == "❌ Отмена":
+        return await cancel(update, context)
+    if not name or len(name) > 60:
+        await update.message.reply_text("Введите имя длиной от 1 до 60 символов.")
+        return UACCESS_MANAGER_NAME
+    target_id = context.user_data.get("uaccess_target_id")
+    if not target_id:
+        await update.message.reply_text("ID не найден. Начните добавление заново.")
+        return ConversationHandler.END
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT 1 FROM workers WHERE telegram_id=? AND is_active=1 LIMIT 1", (target_id,)) as cur:
+            if await cur.fetchone():
+                await update.message.reply_text("Этот ID уже привязан к карточке работника. Нельзя одновременно назначить его бригадиром.")
+                return UACCESS_MANAGER_NAME
+        await db.execute(
+            "INSERT INTO user_profiles(user_id,display_name,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, updated_at=excluded.updated_at",
+            (target_id, name, korea_timestamp())
+        )
+        async with db.execute("SELECT id FROM brigades") as cur:
+            brigade_ids = [int(r[0]) for r in await cur.fetchall()]
+        for bid in brigade_ids:
+            await db.execute(
+                "INSERT INTO user_access(user_id,brigade_id,role,is_active,added_by,created_at) VALUES(?,?,'manager',1,?,?) "
+                "ON CONFLICT(user_id,brigade_id) DO UPDATE SET role='manager',is_active=1,added_by=excluded.added_by",
+                (target_id, bid, update.effective_user.id, korea_timestamp())
+            )
+        await db.execute(
+            "INSERT INTO audit_logs (brigade_id,object_id,user_id,user_name,action,details,created_at) VALUES (?,NULL,?,?, 'Добавление бригадира', ?, ?)",
+            (get_user_brigade_id(update.effective_user.id, context), update.effective_user.id,
+             update.effective_user.full_name, f"Бригадир {name}; Telegram ID {target_id}; доступ ко всем бригадам", korea_timestamp())
+        )
+        await db.commit()
+    USER_ACCESS_CACHE.setdefault(int(target_id), {"brigades": {}})["brigades"] = {
+        int(bid): {"role": "manager", "is_active": True} for bid in brigade_ids
+    }
+    try:
+        await context.bot.send_message(target_id, f"Вам предоставлен доступ бригадира как «{name}». Напишите /start, чтобы открыть меню.")
+        delivery = "Сообщение отправлено."
+    except Exception:
+        delivery = "Попросите бригадира первым написать боту /start."
+    for key in list(context.user_data.keys()):
+        if key.startswith("uaccess_"):
+            context.user_data.pop(key, None)
+    await update.message.reply_text(
+        f"✅ Бригадир <b>{escape(name)}</b> добавлен во все бригады. ID: <code>{target_id}</code>.\n{delivery}",
+        parse_mode="HTML", reply_markup=main_keyboard(update.effective_user.id)
+    )
+    return ConversationHandler.END
 
 
 # ================== РАБОТНИКИ ==================
@@ -2868,12 +3221,37 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^🏢 Управление бригадами$"), brigade_manage_menu))
     app.add_handler(MessageHandler(filters.Regex("^👥 Пользователи$"), users_menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, users_id_input), group=1)
-    app.add_handler(CallbackQueryHandler(users_callback, pattern=r"^usr_(add|list|off_\d+|on_\d+|role_(manager|user))$"))
+    app.add_handler(CallbackQueryHandler(users_callback, pattern=r"^usr_(list|off_\d+|on_\d+|name_\d+|role_(manager|user))$"))
     app.add_handler(MessageHandler(filters.Regex("^👷 Работники$"), workers_menu))
     app.add_handler(MessageHandler(filters.Regex("^🏗️ Объект$"), object_menu))
     app.add_handler(MessageHandler(filters.Regex("^⚙️ Настройки$"), settings_menu))
     app.add_handler(MessageHandler(filters.Regex("^🔄 Сменить бригаду$|^🏢 Бригада:"), switch_brigade_menu))
     app.add_handler(CallbackQueryHandler(switch_brigade_callback, pattern="^swbrig_"))
+
+    # Добавление пользователя: ID -> выбор существующего работника / создание карточки / бригадир.
+    conv_users_add = ConversationHandler(
+        entry_points=[CallbackQueryHandler(users_add_start, pattern=r"^usr_add$")],
+        states={
+            UACCESS_ID: [MessageHandler(filters.TEXT & ~filters.COMMAND, users_add_id_input)],
+            UACCESS_SELECT: [
+                CallbackQueryHandler(users_add_select_worker, pattern=r"^usrbind_\d+$"),
+                CallbackQueryHandler(users_add_new_worker_start, pattern=r"^usrnew$"),
+                CallbackQueryHandler(users_add_manager_start, pattern=r"^usrmanager$"),
+                CallbackQueryHandler(users_add_cancel_callback, pattern=r"^usradd_cancel$"),
+            ],
+            UACCESS_NEW_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, users_add_new_worker_name)],
+            UACCESS_NEW_RATE: [MessageHandler(filters.TEXT & ~filters.COMMAND, users_add_new_worker_rate)],
+            UACCESS_NEW_PERCENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, users_add_new_worker_percent)],
+            UACCESS_MANAGER_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, users_add_manager_name)],
+        },
+        fallbacks=[
+            MessageHandler(filters.Regex(r"^❌ Отмена$"), cancel),
+            CallbackQueryHandler(users_add_cancel_callback, pattern=r"^usradd_cancel$"),
+            CommandHandler("start", start),
+        ],
+        allow_reentry=True,
+    )
+    app.add_handler(conv_users_add)
 
     # Объект
     # Общий обработчик объектов (кроме создания и суммы — их ловят ConversationHandler)
