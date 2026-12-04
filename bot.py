@@ -1271,135 +1271,228 @@ async def advance_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     context.user_data["object_id"] = obj["id"]
     workers = await get_workers(get_user_brigade_id(update.effective_user.id, context))
-    buttons = [[InlineKeyboardButton(w["name"]+" · аванс", callback_data=f"adv_{w['id']}"),
-                InlineKeyboardButton("Полный расчёт", callback_data=f"advfull_{w['id']}")] for w in workers]
-    buttons.append([InlineKeyboardButton("👥 Всем работникам (аванс)", callback_data="adv_all")])
-    await update.message.reply_text(f"{brigade_label(update.effective_user.id, context)}\n\nКому скорректировать аванс? Можно выбрать одного или сразу всех работников.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+    context.user_data["advance_candidates"] = [{"id": int(w["id"]), "name": w["name"]} for w in workers]
+    context.user_data["advance_selected"] = []
+    await advance_show_selection(update, context)
     return ADV_WORKER
 
 
-async def advance_full_settlement(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query=update.callback_query
-    await query.answer()
-    try: wid=int(query.data.split("_",1)[1])
-    except (ValueError,IndexError):
-        await query.message.reply_text("Не удалось определить работника."); return ADV_WORKER
-    oid=int(context.user_data.get("object_id",0))
+async def advance_show_selection(update, context):
+    candidates = context.user_data.get("advance_candidates", [])
+    selected = set(context.user_data.get("advance_selected", []))
+    rows = []
+    for w in candidates:
+        mark = "☑️" if w["id"] in selected else "⬜"
+        rows.append([InlineKeyboardButton(f"{mark} {w['name']}", callback_data=f"advsel_{w['id']}")])
+    rows.append([InlineKeyboardButton("👥 Выбрать всех", callback_data="advsel_all"),
+                 InlineKeyboardButton("Снять выбор", callback_data="advsel_none")])
+    rows.append([InlineKeyboardButton(f"➡️ Начать ({len(selected)})", callback_data="advsel_start")])
+    rows.append([InlineKeyboardButton("❌ Отмена", callback_data="advsel_cancel")])
+    msg = (f"{brigade_label(update.effective_user.id, context)}\n\n"
+           "Сначала выберите работников, с которыми будете работать. "
+           "Затем бот последовательно предложит для каждого аванс или полный расчёт.")
+    markup = InlineKeyboardMarkup(rows)
+    if getattr(update, "callback_query", None):
+        await update.callback_query.edit_message_text(msg, parse_mode="HTML", reply_markup=markup)
+    else:
+        await update.message.reply_text(msg, parse_mode="HTML", reply_markup=markup)
+
+
+async def advance_show_current(update, context):
+    ids = context.user_data.get("advance_queue", [])
+    idx = int(context.user_data.get("advance_index", 0))
+    if idx >= len(ids):
+        names = context.user_data.get("advance_done_names", [])
+        await update.effective_message.reply_text(
+            "✅ Обработка выбранных работников завершена." + ("\n" + "\n".join(names) if names else ""),
+            reply_markup=main_keyboard(update.effective_user.id))
+        keep = context.user_data.get("active_brigade_id")
+        clear_temp_data(context)
+        if keep: context.user_data["active_brigade_id"] = keep
+        return ConversationHandler.END
+    wid = ids[idx]
+    worker = next((w for w in context.user_data.get("advance_candidates", []) if w["id"] == wid), None)
+    if not worker:
+        context.user_data["advance_index"] = idx + 1
+        return await advance_show_current(update, context)
+    context.user_data["current_advance_worker_id"] = wid
+    context.user_data["current_advance_worker_name"] = worker["name"]
+    text = (f"Работник {idx+1} из {len(ids)}: <b>{escape(worker['name'])}</b>\n"
+            "Выберите действие:")
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("💰 Добавить / изменить аванс", callback_data="advact_advance")],
+        [InlineKeyboardButton("✅ Полный расчёт", callback_data="advact_full")],
+        [InlineKeyboardButton("⏭ Пропустить", callback_data="advact_skip")],
+        [InlineKeyboardButton("Завершить список", callback_data="advact_done")],
+    ])
+    await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+    return ADV_WORKER
+
+
+async def advance_selection_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    data = q.data
+    selected = set(context.user_data.get("advance_selected", []))
+    candidates = context.user_data.get("advance_candidates", [])
+    if data == "advsel_cancel":
+        await q.edit_message_text("Операция отменена.")
+        return ConversationHandler.END
+    if data == "advsel_all":
+        selected = {w["id"] for w in candidates}
+    elif data == "advsel_none":
+        selected.clear()
+    elif data == "advsel_start":
+        if not selected:
+            await q.answer("Сначала выберите хотя бы одного работника.", show_alert=True)
+            return ADV_WORKER
+        context.user_data["advance_queue"] = [w["id"] for w in candidates if w["id"] in selected]
+        context.user_data["advance_index"] = 0
+        context.user_data["advance_done_names"] = []
+        await q.edit_message_text("Список работников зафиксирован. Начинаем по очереди.")
+        return await advance_show_current(update, context)
+    else:
+        try: wid = int(data.split("_", 1)[1])
+        except (ValueError, IndexError): return ADV_WORKER
+        if wid in selected: selected.remove(wid)
+        else: selected.add(wid)
+    context.user_data["advance_selected"] = list(selected)
+    await advance_show_selection(update, context)
+    return ADV_WORKER
+
+
+async def advance_action_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    action = q.data.split("_", 1)[1]
+    if action == "done":
+        context.user_data["advance_index"] = len(context.user_data.get("advance_queue", []))
+        return await advance_show_current(update, context)
+    if action == "skip":
+        context.user_data["advance_done_names"].append(f"⏭ {context.user_data.get('current_advance_worker_name', '')}: пропущен")
+        context.user_data["advance_index"] += 1
+        await q.edit_message_text("Работник пропущен.")
+        return await advance_show_current(update, context)
+    wid = context.user_data.get("current_advance_worker_id")
+    if not wid:
+        await q.edit_message_text("Не удалось определить работника. Начните заново.")
+        return ConversationHandler.END
+    if action == "advance":
+        context.user_data["worker_ids"] = [wid]
+        context.user_data["worker_names"] = [context.user_data.get("current_advance_worker_name", "")]
+        await q.message.reply_text(
+            f"Введите сумму аванса для {escape(context.user_data['current_advance_worker_name'])}:\n"
+            "➕ Положительное число — добавить аванс\n➖ Отрицательное — уменьшить аванс / отметить возврат.",
+            parse_mode="HTML", reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True))
+        return ADV_AMOUNT
+    if action == "full":
+        return await advance_full_settlement(update, context, wid)
+    return ADV_WORKER
+
+
+async def advance_full_settlement(update: Update, context: ContextTypes.DEFAULT_TYPE, worker_id=None):
+    query = update.callback_query
+    wid = worker_id or int(query.data.split("_", 1)[1])
+    oid = int(context.user_data.get("object_id", 0))
     async with aiosqlite.connect(DB_PATH) as db:
-        info=await calculate_worker_object_balance(db,wid,oid)
+        info = await calculate_worker_object_balance(db, wid, oid)
     if not info:
-        await query.message.reply_text("Не удалось найти работника или выбранный объект."); return ADV_WORKER
-    if info['balance']<=0:
-        await query.message.reply_text(f"У {escape(info['worker_name'])} нет положительного остатка к выплате по объекту «{escape(info['object_name'])}».\nТекущий остаток: {info['balance']:,} ₩",parse_mode="HTML")
+        await query.message.reply_text("Не удалось найти работника или выбранный объект.")
         return ADV_WORKER
-    context.user_data['full_settlement_worker_id']=wid
-    context.user_data['full_settlement_amount']=int(info['balance'])
+    if info['balance'] <= 0:
+        await query.message.reply_text(f"У {escape(info['worker_name'])} нет положительного остатка. Текущий остаток: {info['balance']:,} ₩", parse_mode="HTML")
+        context.user_data["advance_index"] += 1
+        return await advance_show_current(update, context)
+    context.user_data['full_settlement_worker_id'] = wid
+    context.user_data['full_settlement_amount'] = int(info['balance'])
     await query.message.reply_text(
         f"<b>Подтвердить полный расчёт?</b>\nРаботник: {escape(info['worker_name'])}\nОбъект: {escape(info['object_name'])}\n"
         f"Дни: {info['days']:g}\nНачислено: {info['earned']:,} ₩\nАвансы/выплаты: {info['advances']:,} ₩\n"
-        f"<b>К выплате сейчас: {info['balance']:,} ₩</b>\n\nПосле подтверждения эта сумма будет записана как выплата, а работник получит уведомление.",
-        parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Подтвердить полный расчёт",callback_data="advfull_confirm")],
-            [InlineKeyboardButton("❌ Отмена",callback_data="advfull_cancel")]
-        ]))
+        f"<b>К выплате сейчас: {info['balance']:,} ₩</b>", parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Подтвердить полный расчёт", callback_data="advfull_confirm")],
+            [InlineKeyboardButton("❌ Отмена", callback_data="advfull_cancel")]]))
     return ADV_WORKER
 
 
 async def advance_full_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query
+    q = update.callback_query
     await q.answer()
-    if q.data=="advfull_cancel":
-        context.user_data.pop('full_settlement_worker_id',None); context.user_data.pop('full_settlement_amount',None)
-        await q.edit_message_text("Полный расчёт отменён.")
-        return ADV_WORKER
-    wid=context.user_data.get('full_settlement_worker_id'); amount=context.user_data.get('full_settlement_amount')
-    oid=context.user_data.get('object_id')
-    if not wid or not amount or not oid:
-        await q.edit_message_text("Данные расчёта устарели. Начните операцию заново."); return ConversationHandler.END
+    if q.data == "advfull_cancel":
+        context.user_data.pop('full_settlement_worker_id', None)
+        context.user_data.pop('full_settlement_amount', None)
+        await q.edit_message_text("Полный расчёт отменён. Можно выбрать другое действие для этого работника.")
+        return await advance_show_current(update, context)
+    wid = context.user_data.get('full_settlement_worker_id')
+    oid = context.user_data.get('object_id')
+    if not wid or not oid:
+        await q.edit_message_text("Данные расчёта устарели. Начните операцию заново.")
+        return ConversationHandler.END
     async with aiosqlite.connect(DB_PATH) as db:
-        # Пересчитываем остаток непосредственно перед записью, чтобы не выплатить устаревшую сумму.
-        info=await calculate_worker_object_balance(db,int(wid),int(oid))
-        if not info or info['balance']<=0:
-            await q.edit_message_text("Остаток уже изменился. Обновите данные и повторите расчёт."); return ConversationHandler.END
-        amount=int(info['balance'])
-        now=korea_timestamp()
+        info = await calculate_worker_object_balance(db, int(wid), int(oid))
+        if not info or info['balance'] <= 0:
+            await q.edit_message_text("Остаток уже изменился. Работник не рассчитан.")
+            context.user_data["advance_index"] += 1
+            return await advance_show_current(update, context)
+        amount = int(info['balance'])
+        now = korea_timestamp()
         await db.execute("INSERT INTO advances(object_id,worker_id,amount,note,created_at) VALUES(?,?,?,?,?)",
-                         (oid,wid,amount,"Полный расчёт по объекту",now))
+                         (oid, wid, amount, "Полный расчёт по объекту", now))
         await db.execute("INSERT OR REPLACE INTO worker_settlements(object_id,worker_id,amount,settled_at,settled_by) VALUES(?,?,?,?,?)",
-                         (oid,wid,amount,now,int(q.from_user.id)))
-        await audit_log(db,update,context,oid,"Полный расчёт работника",f"{info['worker_name']}; выплачено {amount:,} ₩; объект {info['object_name']}")
+                         (oid, wid, amount, now, int(q.from_user.id)))
+        await audit_log(db, update, context, oid, "Полный расчёт работника", f"{info['worker_name']}; выплачено {amount:,} ₩; объект {info['object_name']}")
         await db.commit()
-    await notify_worker(int(wid),f"✅ <b>Полный расчёт произведён</b>\nОбъект: <b>{escape(info['object_name'])}</b>\nВыплачено: <b>{amount:,} ₩</b>\nРасчёт по этому объекту закрыт.",context)
-    await q.edit_message_text(f"✅ Полный расчёт завершён.\nРаботник: {escape(info['worker_name'])}\nОбъект: {escape(info['object_name'])}\nВыплачено: {amount:,} ₩",parse_mode="HTML")
-    context.user_data.pop('full_settlement_worker_id',None); context.user_data.pop('full_settlement_amount',None)
-    return ConversationHandler.END
+    await notify_worker(int(wid), f"✅ <b>Полный расчёт произведён</b>\nОбъект: <b>{escape(info['object_name'])}</b>\nВыплачено: <b>{amount:,} ₩</b>\nРасчёт по этому объекту закрыт.", context)
+    await q.edit_message_text(f"✅ Полный расчёт: {escape(info['worker_name'])} — {amount:,} ₩. Переходим к следующему.", parse_mode="HTML")
+    context.user_data.setdefault("advance_done_names", []).append(f"✅ {info['worker_name']}: {amount:,} ₩ — полный расчёт")
+    context.user_data.pop('full_settlement_worker_id', None)
+    context.user_data.pop('full_settlement_amount', None)
+    context.user_data["advance_index"] += 1
+    return await advance_show_current(update, context)
 
 
 async def advance_worker(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    target = query.data.split("_", 1)[1]
-    if target == "all":
-        context.user_data["worker_ids"] = [w["id"] for w in await get_workers(get_user_brigade_id(query.from_user.id, context))]
-        context.user_data["worker_names"] = [w["name"] for w in await get_workers(get_user_brigade_id(query.from_user.id, context))]
-    else:
-        wid = int(target)
-        context.user_data["worker_ids"] = [wid]
-        async with aiosqlite.connect(DB_PATH) as db:
-            async with db.execute("SELECT name FROM workers WHERE id=?", (wid,)) as cur:
-                row = await cur.fetchone()
-        context.user_data["worker_names"] = [row[0] if row else str(wid)]
-    await query.message.reply_text("Введите сумму корректировки для каждого выбранного работника:\n➕ Например, 50000 — добавить аванс\n➖ Например, -20000 — уменьшить аванс или отметить возврат денег\nНоль вводить не нужно.",
-                                   reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True))
-    return ADV_AMOUNT
+    # Совместимость со старыми callback; новые кнопки используют advsel_/advact_.
+    return await advance_selection_callback(update, context)
 
 
 async def advance_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.text == "❌ Отмена":
-        return await cancel(update, context)
+        context.user_data.pop("amount", None)
+        return await advance_show_current(update, context)
     try:
         amount = int(update.message.text.replace(" ", "").replace(",", ""))
-        if amount == 0:
-            raise ValueError
+        if amount == 0: raise ValueError
     except ValueError:
-        await update.message.reply_text("Введите ненулевую сумму: положительную для добавления или отрицательную для уменьшения аванса.")
+        await update.message.reply_text("Введите ненулевую сумму: положительную или отрицательную.")
         return ADV_AMOUNT
     context.user_data["amount"] = amount
-    await update.message.reply_text(
-        "Комментарий (или нажмите «Нет»):",
-        reply_markup=ReplyKeyboardMarkup(
-            [[KeyboardButton("Нет")], [KeyboardButton("❌ Отмена")]],
-            resize_keyboard=True
-        )
-    )
+    await update.message.reply_text("Комментарий (или нажмите «Нет»):", reply_markup=ReplyKeyboardMarkup(
+        [[KeyboardButton("Нет")], [KeyboardButton("❌ Отмена")]], resize_keyboard=True))
     return ADV_NOTE
 
 
 async def advance_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.text == "❌ Отмена":
-        return await cancel(update, context)
+        context.user_data.pop("amount", None)
+        return await advance_show_current(update, context)
     note = "" if update.message.text.strip() in ("Нет", "-", "нет") else update.message.text.strip()
+    wid = context.user_data.get("current_advance_worker_id")
+    worker_name = context.user_data.get("current_advance_worker_name", str(wid))
+    amount = int(context.user_data["amount"])
     async with aiosqlite.connect(DB_PATH) as db:
-        worker_ids = context.user_data.get("worker_ids", [context.user_data.get("worker_id")])
-        for wid in worker_ids:
-            if wid is not None:
-                await db.execute(
-                    "INSERT INTO advances (object_id, worker_id, amount, note, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (context.user_data["object_id"], wid, context.user_data["amount"], note, korea_timestamp())
-                )
-                await audit_log(db, update, context, context.user_data["object_id"], "Аванс",
-                                f"Работник ID {wid}; сумма {context.user_data['amount']:+,} ₩; {note or 'без комментария'}")
+        await db.execute("INSERT INTO advances (object_id, worker_id, amount, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                         (context.user_data["object_id"], wid, amount, note, korea_timestamp()))
+        await audit_log(db, update, context, context.user_data["object_id"], "Аванс",
+                        f"Работник {worker_name}; сумма {amount:+,} ₩; {note or 'без комментария'}")
         await db.commit()
     brigade_name = await get_brigade_name(get_user_brigade_id(update.effective_user.id, context))
-    for wid, worker_name in zip(worker_ids, context.user_data.get("worker_names", [])):
-        await notify_worker(wid, f"💰 Изменение аванса\nБригада: <b>{escape(brigade_name)}</b>\nРаботник: <b>{escape(worker_name)}</b>\nСумма: {context.user_data['amount']:+,} ₩\nКомментарий: {escape(note or 'без комментария')}", context)
-    names = ", ".join(context.user_data.get("worker_names", [])) or "выбранным работникам"
-    amount = context.user_data["amount"]
-    action = "Аванс добавлен" if amount > 0 else "Аванс уменьшен / возврат учтён"
-    await update.message.reply_text(f"✅ {action}: {amount:+,} ₩ на каждого. Работники: {names}",
-                                    reply_markup=main_keyboard(update.effective_user.id))
-    clear_temp_data(context)
-    return ConversationHandler.END
+    await notify_worker(wid, f"💰 Изменение аванса\nБригада: <b>{escape(brigade_name)}</b>\nСумма: {amount:+,} ₩\nКомментарий: {escape(note or 'без комментария')}", context)
+    context.user_data.setdefault("advance_done_names", []).append(f"💰 {worker_name}: {amount:+,} ₩ — аванс")
+    context.user_data.pop("amount", None)
+    context.user_data["advance_index"] += 1
+    await update.message.reply_text(f"✅ Аванс записан для {worker_name}.")
+    return await advance_show_current(update, context)
 
 
 # ================== РАСХОД ==================
@@ -3524,9 +3617,9 @@ def main():
         entry_points=[MessageHandler(filters.Regex("^💰 Аванс работнику$"), advance_start)],
         states={
             ADV_WORKER: [
-                CallbackQueryHandler(advance_full_settlement, pattern=r"^advfull_\d+$"),
+                CallbackQueryHandler(advance_selection_callback, pattern=r"^advsel_"),
+                CallbackQueryHandler(advance_action_callback, pattern=r"^advact_"),
                 CallbackQueryHandler(advance_full_confirm, pattern=r"^advfull_(confirm|cancel)$"),
-                CallbackQueryHandler(advance_worker, pattern=r"^adv_(all|\d+)$"),
             ],
             ADV_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, advance_amount)],
             ADV_NOTE: [MessageHandler(filters.TEXT & ~filters.COMMAND, advance_note)],
