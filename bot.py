@@ -1391,6 +1391,7 @@ async def users_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("➕ Добавить пользователя", callback_data="usr_add")],
         [InlineKeyboardButton("📋 Список пользователей", callback_data="usr_list")],
+        [InlineKeyboardButton("🔄 Изменить роль", callback_data="usr_roles_list")],
     ])
     await update.message.reply_text(f"Управление доступом · <b>{bname}</b>", reply_markup=kb, parse_mode="HTML")
 
@@ -1402,7 +1403,7 @@ async def users_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("Нет доступа", show_alert=True)
         return
     await q.answer()
-    if q.data == "usr_list":
+    if q.data in ("usr_list", "usr_roles_list"):
         bid = get_user_brigade_id(uid, context)
         async with aiosqlite.connect(DB_PATH) as db:
             db.row_factory = aiosqlite.Row
@@ -1424,19 +1425,136 @@ async def users_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not rows:
             await q.message.reply_text("В этой бригаде пока нет добавленных пользователей.")
             return
-        buttons = []
-        lines = ["<b>Пользователи бригады:</b>"]
+        # Один пользователь может иметь и карточку работника, и права бригадира.
+        # Показываем его один раз, выбирая manager как текущую роль.
+        grouped = {}
         for row in rows:
+            tid = int(row["user_id"])
+            old = grouped.get(tid)
+            priority = {"manager": 3, "worker": 2, "user": 1}
+            if old is None or priority.get(row["role"], 0) > priority.get(old["role"], 0):
+                grouped[tid] = dict(row)
+            else:
+                grouped[tid]["is_active"] = max(int(grouped[tid]["is_active"]), int(row["is_active"]))
+        buttons = []
+        lines = ["<b>Пользователи:</b>"]
+        for target_id, row in grouped.items():
             role_name = "Бригадир" if row["role"] == "manager" else ("Работник" if row["role"] == "worker" else "Пользователь")
             status = "✅" if row["is_active"] else "⛔"
             display_name = row["display_name"] or "Имя не указано"
-            lines.append(f"{status} <b>{escape(display_name)}</b> — <code>{row['user_id']}</code> — {role_name}")
-            buttons.append([InlineKeyboardButton(f"✏️ Имя: {display_name[:30]}", callback_data=f"usr_name_{row['user_id']}")])
+            lines.append(f"{status} <b>{escape(display_name)}</b> — <code>{target_id}</code> — {role_name}")
+            buttons.append([InlineKeyboardButton(f"✏️ Имя: {display_name[:30]}", callback_data=f"usr_name_{target_id}")])
+            buttons.append([InlineKeyboardButton(f"🔄 Изменить роль: {display_name[:24]}", callback_data=f"usr_change_role_{target_id}")])
             if row["is_active"]:
-                buttons.append([InlineKeyboardButton(f"⛔ Отключить {display_name[:20]}", callback_data=f"usr_off_{row['user_id']}")])
+                buttons.append([InlineKeyboardButton(f"⛔ Отключить {display_name[:20]}", callback_data=f"usr_off_{target_id}")])
             else:
-                buttons.append([InlineKeyboardButton(f"✅ Вернуть {display_name[:20]}", callback_data=f"usr_on_{row['user_id']}")])
+                buttons.append([InlineKeyboardButton(f"✅ Вернуть {display_name[:20]}", callback_data=f"usr_on_{target_id}")])
         await q.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML")
+        return
+    if q.data.startswith("usr_change_role_"):
+        try:
+            target_id = int(q.data.rsplit("_", 1)[1])
+        except ValueError:
+            await q.message.reply_text("Не удалось определить пользователя.")
+            return
+        if target_id in SUPER_ADMIN_IDS:
+            await q.message.reply_text("Роль главного администратора здесь изменить нельзя.")
+            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT 1 FROM user_access WHERE user_id=? AND role='manager' LIMIT 1", (target_id,)) as cur:
+                is_manager_now = await cur.fetchone() is not None
+            async with db.execute("SELECT 1 FROM workers WHERE telegram_id=? AND is_active=1 LIMIT 1", (target_id,)) as cur:
+                has_worker_card = await cur.fetchone() is not None
+            async with db.execute("SELECT display_name FROM user_profiles WHERE user_id=?", (target_id,)) as cur:
+                name_row = await cur.fetchone()
+        display_name = name_row[0] if name_row and name_row[0] else str(target_id)
+        if is_manager_now:
+            if not has_worker_card:
+                await q.message.reply_text(
+                    f"У пользователя <b>{escape(display_name)}</b> нет активной карточки работника.\n"
+                    "Нельзя снять роль бригадира, пока не будет привязана карточка работника.",
+                    parse_mode="HTML"
+                )
+                return
+            target_role = "worker"
+            question = "Бригадир → Работник"
+            detail = "Права бригадира будут сняты во всех бригадах. Карточка работника и история сохранятся."
+        else:
+            if not has_worker_card:
+                await q.message.reply_text(
+                    f"У пользователя <b>{escape(display_name)}</b> нет активной карточки работника.\n"
+                    "Сначала привяжите Telegram ID к работнику через «Добавить пользователя».",
+                    parse_mode="HTML"
+                )
+                return
+            target_role = "manager"
+            question = "Работник → Бригадир"
+            detail = "Права бригадира будут выданы во всех бригадах. Карточка работника и история сохранятся."
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Подтвердить", callback_data=f"usr_role_set_{target_role}_{target_id}")],
+            [InlineKeyboardButton("❌ Отмена", callback_data="usr_role_cancel")],
+        ])
+        await q.message.reply_text(
+            f"Изменить роль пользователя <b>{escape(display_name)}</b> (<code>{target_id}</code>)?\n"
+            f"<b>{question}</b>\n{detail}",
+            reply_markup=kb, parse_mode="HTML"
+        )
+        return
+    if q.data == "usr_role_cancel":
+        await q.message.reply_text("Изменение роли отменено.")
+        return
+    if q.data.startswith("usr_role_set_"):
+        parts = q.data.split("_")
+        if len(parts) != 5 or parts[3] not in ("manager", "worker"):
+            await q.message.reply_text("Некорректная команда изменения роли.")
+            return
+        target_role = parts[3]
+        try:
+            target_id = int(parts[4])
+        except ValueError:
+            await q.message.reply_text("Не удалось определить пользователя.")
+            return
+        if target_id in SUPER_ADMIN_IDS:
+            await q.message.reply_text("Роль главного администратора изменить нельзя.")
+            return
+        bid = get_user_brigade_id(uid, context)
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT 1 FROM workers WHERE telegram_id=? AND is_active=1 LIMIT 1", (target_id,)) as cur:
+                has_worker_card = await cur.fetchone() is not None
+            if not has_worker_card:
+                await q.message.reply_text("Активная карточка работника не найдена. Роль не изменена.")
+                return
+            if target_role == "manager":
+                async with db.execute("SELECT id FROM brigades") as cur:
+                    brigade_ids = [int(r[0]) for r in await cur.fetchall()]
+                for target_bid in brigade_ids:
+                    await db.execute(
+                        "INSERT INTO user_access(user_id,brigade_id,role,is_active,added_by,created_at) VALUES(?,?,'manager',1,?,?) "
+                        "ON CONFLICT(user_id,brigade_id) DO UPDATE SET role='manager',is_active=1,added_by=excluded.added_by",
+                        (target_id, target_bid, uid, korea_timestamp())
+                    )
+                action = "Повышение до бригадира"
+                details = f"Пользователь {target_id} повышен до бригадира; карточка работника сохранена"
+                USER_ACCESS_CACHE.setdefault(target_id, {"brigades": {}})["brigades"] = {
+                    int(x): {"role": "manager", "is_active": True} for x in brigade_ids
+                }
+                result_text = "Пользователь назначен бригадиром во всех бригадах. Карточка работника и история сохранены."
+            else:
+                await db.execute("DELETE FROM user_access WHERE user_id=? AND role='manager'", (target_id,))
+                async with db.execute("SELECT brigade_id,role,is_active FROM user_access WHERE user_id=?", (target_id,)) as cur:
+                    remaining = await cur.fetchall()
+                USER_ACCESS_CACHE[target_id] = {"brigades": {
+                    int(r[0]): {"role": r[1], "is_active": bool(r[2])} for r in remaining
+                }}
+                action = "Возврат к роли работника"
+                details = f"С пользователя {target_id} сняты права бригадира; карточка работника сохранена"
+                result_text = "Права бригадира сняты. Пользователь снова имеет доступ только к личной статистике работника."
+            await db.execute(
+                "INSERT INTO audit_logs(brigade_id,object_id,user_id,user_name,action,details,created_at) VALUES(?,NULL,?,?,?, ?,?)",
+                (bid, uid, q.from_user.full_name, action, details, korea_timestamp())
+            )
+            await db.commit()
+        await q.message.reply_text(result_text)
         return
     if q.data.startswith("usr_name_"):
         try:
@@ -1621,7 +1739,7 @@ async def users_add_id_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT DISTINCT name FROM workers WHERE telegram_id=? AND is_active=1", (target_id,)) as cur:
             linked = [r[0] for r in await cur.fetchall()]
-        async with db.execute("SELECT 1 FROM user_access WHERE user_id=? AND role='manager' AND is_active=1 LIMIT 1", (target_id,)) as cur:
+        async with db.execute("SELECT 1 FROM user_access WHERE user_id=? AND role='manager' LIMIT 1", (target_id,)) as cur:
             is_manager = await cur.fetchone()
     if linked:
         await update.message.reply_text(f"Этот ID уже привязан к работнику: {', '.join(linked)}. Сначала проверьте список пользователей.")
@@ -3221,7 +3339,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^🏢 Управление бригадами$"), brigade_manage_menu))
     app.add_handler(MessageHandler(filters.Regex("^👥 Пользователи$"), users_menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, users_id_input), group=1)
-    app.add_handler(CallbackQueryHandler(users_callback, pattern=r"^usr_(list|off_\d+|on_\d+|name_\d+|role_(manager|user))$"))
+    app.add_handler(CallbackQueryHandler(users_callback, pattern=r"^usr_(list|roles_list|off_\d+|on_\d+|name_\d+|change_role_\d+|role_set_(manager|worker)_\d+|role_cancel|role_(manager|user))$"))
     app.add_handler(MessageHandler(filters.Regex("^👷 Работники$"), workers_menu))
     app.add_handler(MessageHandler(filters.Regex("^🏗️ Объект$"), object_menu))
     app.add_handler(MessageHandler(filters.Regex("^⚙️ Настройки$"), settings_menu))
