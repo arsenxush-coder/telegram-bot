@@ -804,6 +804,8 @@ async def object_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if (selected.get("work_type") or "profit") != "daily":
             buttons.append([InlineKeyboardButton("💰 Указать/изменить сумму", callback_data="obj_set_sum")])
     buttons.append([InlineKeyboardButton("📋 Инфо об объекте", callback_data="obj_info")])
+    if is_admin(update.effective_user.id, context):
+        buttons.append([InlineKeyboardButton("🔒 Закрыть объект", callback_data="obj_close")])
     # В каждой бригаде один объект. Новый объект создаётся вместе с новой бригадой.
     type_label = "илтан" if (selected.get("work_type") or "profit") == "daily" else "с прибылью"
     text = (f"{brigade_label(update.effective_user.id, context)}\n<b>Выбранный объект:</b> {escape(selected['name'])}\n"
