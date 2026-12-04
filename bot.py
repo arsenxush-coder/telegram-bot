@@ -9,7 +9,7 @@ import logging
 import os
 import math
 from html import escape
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 from typing import Optional
 
@@ -135,6 +135,7 @@ async def init_db():
                 worker_id INTEGER NOT NULL,
                 work_date TEXT NOT NULL,
                 days REAL NOT NULL DEFAULT 1,
+                daily_rate INTEGER,
                 overtime_hours REAL NOT NULL DEFAULT 0,
                 UNIQUE(object_id, worker_id, work_date)
             );
@@ -200,6 +201,46 @@ async def init_db():
                 display_name TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS monthly_worker_stats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                month TEXT NOT NULL,
+                worker_id INTEGER NOT NULL,
+                object_id INTEGER NOT NULL,
+                brigade_id INTEGER NOT NULL,
+                worker_name TEXT NOT NULL,
+                object_name TEXT NOT NULL,
+                brigade_name TEXT NOT NULL,
+                days REAL NOT NULL DEFAULT 0,
+                overtime_hours REAL NOT NULL DEFAULT 0,
+                wage INTEGER NOT NULL DEFAULT 0,
+                profit_share INTEGER NOT NULL DEFAULT 0,
+                cumulative_profit_share INTEGER NOT NULL DEFAULT 0,
+                paid INTEGER NOT NULL DEFAULT 0,
+                cumulative_balance INTEGER NOT NULL DEFAULT 0,
+                recorded_at TEXT NOT NULL,
+                UNIQUE(month, worker_id, object_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_monthly_stats_month_worker
+                ON monthly_worker_stats(month, worker_id);
+            CREATE TABLE IF NOT EXISTS monthly_report_deliveries (
+                month TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                sent_at TEXT NOT NULL,
+                PRIMARY KEY(month, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS monthly_profit_baselines (
+                worker_id INTEGER NOT NULL,
+                object_id INTEGER NOT NULL,
+                cumulative_profit_share INTEGER NOT NULL DEFAULT 0,
+                captured_at TEXT NOT NULL,
+                PRIMARY KEY(worker_id, object_id)
+            );
+            CREATE TABLE IF NOT EXISTS object_closure_reports (
+                object_id INTEGER PRIMARY KEY,
+                report_text TEXT NOT NULL,
+                closed_at TEXT NOT NULL,
+                closed_by INTEGER NOT NULL
+            );
         """)
         # Миграция user_access: раньше один Telegram ID мог состоять только в одной бригаде.
         # Пересоздаём таблицу с составным ключом, сохраняя все существующие назначения.
@@ -235,6 +276,7 @@ async def init_db():
             "ALTER TABLE workers ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE workers ADD COLUMN telegram_id INTEGER",
             "ALTER TABLE work_logs ADD COLUMN overtime_hours REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE work_logs ADD COLUMN daily_rate INTEGER",
             "ALTER TABLE expenses ADD COLUMN user_id INTEGER",
             "ALTER TABLE expenses ADD COLUMN user_name TEXT",
         ]:
@@ -546,6 +588,8 @@ async def access_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.message and update.message.text and (update.message.text.startswith("/start") or update.message.text.startswith("/help") or update.message.text in allowed_text):
             return
         if update.callback_query:
+            if update.callback_query.data and update.callback_query.data.startswith("mystats_month_"):
+                return
             await update.callback_query.answer("Работникам доступен только просмотр собственной статистики", show_alert=True)
         elif update.message:
             await update.message.reply_text("Вам доступен только раздел «Моя статистика».", reply_markup=main_keyboard(user.id))
@@ -576,13 +620,16 @@ async def calculate_worker_object_balance(db, worker_id: int, object_id: int):
     if not worker:
         return None
     ot_rate = int(float(await get_setting("ot_rate", str(DEFAULT_OT_RATE))))
-    async with db.execute("SELECT COALESCE(SUM(days),0),COALESCE(SUM(overtime_hours),0) FROM work_logs WHERE worker_id=? AND object_id=?", (worker_id, object_id)) as cur:
-        days, hours = await cur.fetchone()
+    async with db.execute("""SELECT COALESCE(SUM(days),0),COALESCE(SUM(overtime_hours),0),
+                                  COALESCE(SUM(days*COALESCE(daily_rate,?)),0)
+                           FROM work_logs WHERE worker_id=? AND object_id=?""",
+                          (int(worker['daily_rate'] or 0),worker_id,object_id)) as cur:
+        days, hours, base_wage = await cur.fetchone()
     days=float(days or 0); hours=float(hours or 0)
-    wage=int(days*int(worker['daily_rate'] or 0)+hours*ot_rate)
+    wage=int(float(base_wage or 0)+hours*ot_rate)
     share=0
     if (worker['work_type'] or 'profit') != 'daily' and float(worker['percent'] or 0)>0:
-        async with db.execute("""SELECT COALESCE(SUM(wl.days*w.daily_rate + wl.overtime_hours*?),0)
+        async with db.execute("""SELECT COALESCE(SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate) + wl.overtime_hours*?),0)
                                FROM work_logs wl JOIN workers w ON w.id=wl.worker_id WHERE wl.object_id=?""", (ot_rate,object_id)) as cur:
             all_wages=int(float((await cur.fetchone())[0] or 0))
         async with db.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE object_id=?", (object_id,)) as cur:
@@ -610,7 +657,7 @@ async def worker_cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Карточка работника не привязана. Обратитесь к главному администратору.")
             return
         lines=["<b>Моя статистика по объектам</b>"]
-        grand_days=0.0; grand_hours=0.0; grand_earned=0; grand_advances=0; grand_balance=0
+        grand_days=0.0; grand_hours=0.0; grand_wage=0; grand_share=0; grand_earned=0; grand_advances=0; grand_balance=0
         seen=set()
         for w in workers:
             async with db.execute("SELECT id,name FROM objects WHERE brigade_id=? ORDER BY id",(w['brigade_id'],)) as cur:
@@ -626,17 +673,356 @@ async def worker_cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     settled=await cur.fetchone()
                 lines += ["",f"<b>🏗 {escape(info['object_name'])}</b>",
                           f"Рабочие дни: {info['days']:g}",f"Сверхурочные: {info['hours']:g} ч",
-                          f"Начислено: {info['earned']:,} ₩",f"Авансы и выплаты: {info['advances']:,} ₩",
+                          f"Зарплата: {info['wage']:,} ₩",f"Доля прибыли: {info['share']:,} ₩",
+                          f"Всего начислено: {info['earned']:,} ₩",f"Авансы и выплаты: {info['advances']:,} ₩",
                           f"Остаток к выплате: <b>{info['balance']:,} ₩</b>"]
                 if settled and info['balance']<=0:
                     lines.append("<i>Полный расчёт произведён, расчёт по объекту закрыт.</i>")
                 elif settled and info['balance']>0:
                     lines.append("<i>После последнего расчёта появились новые начисления.</i>")
-                grand_days+=info['days']; grand_hours+=info['hours']; grand_earned+=info['earned']; grand_advances+=info['advances']; grand_balance+=info['balance']
+                grand_days+=info['days']; grand_hours+=info['hours']; grand_wage+=info['wage']; grand_share+=info['share']; grand_earned+=info['earned']; grand_advances+=info['advances']; grand_balance+=info['balance']
         lines += ["","<b>ИТОГО ПО ВСЕМ ОБЪЕКТАМ</b>",f"Рабочие дни: {grand_days:g}",f"Сверхурочные: {grand_hours:g} ч",
-                  f"Всего начислено: {grand_earned:,} ₩",f"Всего авансов и выплат: {grand_advances:,} ₩",
+                  f"Зарплата: {grand_wage:,} ₩",f"Доля прибыли: {grand_share:,} ₩",f"Всего начислено: {grand_earned:,} ₩",f"Всего авансов и выплат: {grand_advances:,} ₩",
                   f"<b>Общий остаток к выплате: {grand_balance:,} ₩</b>"]
         await update.message.reply_text("\n".join(lines),parse_mode="HTML",reply_markup=main_keyboard(uid))
+
+
+def _month_bounds(month: str):
+    year, mon = (int(x) for x in month.split("-", 1))
+    start = date(year, mon, 1)
+    if mon == 12:
+        next_month = date(year + 1, 1, 1)
+    else:
+        next_month = date(year, mon + 1, 1)
+    return start.isoformat(), (next_month - timedelta(days=1)).isoformat()
+
+
+def _previous_month(now: datetime | None = None) -> str:
+    today = (now or korea_now()).date()
+    first = today.replace(day=1)
+    prev_last = first - timedelta(days=1)
+    return prev_last.strftime("%Y-%m")
+
+
+async def ensure_profit_share_baselines():
+    """Фиксирует стартовый уровень долей прибыли, чтобы не приписывать старые доходы первому месяцу новой версии."""
+    ot_rate = int(float(await get_setting("ot_rate", str(DEFAULT_OT_RATE))))
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT value FROM settings WHERE key='profit_share_baselines_initialized'") as cur:
+            initialized = await cur.fetchone()
+        if initialized:
+            return
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""SELECT w.id AS worker_id,w.percent,o.id AS object_id,o.total_sum,o.work_type
+                               FROM workers w JOIN objects o ON o.brigade_id=w.brigade_id
+                               WHERE w.is_active=1""") as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+        for r in rows:
+            wid, oid = int(r["worker_id"]), int(r["object_id"])
+            async with db.execute("SELECT 1 FROM monthly_profit_baselines WHERE worker_id=? AND object_id=?", (wid,oid)) as cur:
+                if await cur.fetchone():
+                    continue
+            if (r["work_type"] or "profit") == "daily" or float(r["percent"] or 0) <= 0:
+                share = 0
+            else:
+                async with db.execute("""SELECT COALESCE(SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate) + wl.overtime_hours*?),0)
+                                       FROM work_logs wl JOIN workers w ON w.id=wl.worker_id
+                                       WHERE wl.object_id=?""", (ot_rate,oid)) as cur:
+                    wages = int(float((await cur.fetchone())[0] or 0))
+                async with db.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE object_id=?", (oid,)) as cur:
+                    expenses = int((await cur.fetchone())[0] or 0)
+                profit = int(r["total_sum"] or 0) - wages - expenses
+                share = int(max(profit,0) * float(r["percent"])/100)
+            await db.execute("INSERT OR IGNORE INTO monthly_profit_baselines(worker_id,object_id,cumulative_profit_share,captured_at) VALUES(?,?,?,?)",
+                             (wid,oid,share,korea_timestamp()))
+        await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('profit_share_baselines_initialized','1')")
+        await db.commit()
+
+
+async def create_monthly_snapshot(month: str):
+    """Фиксирует месячные начисления по каждому работнику и объекту один раз."""
+    start_date, end_date = _month_bounds(month)
+    ot_rate = int(float(await get_setting("ot_rate", str(DEFAULT_OT_RATE))))
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""SELECT w.id AS worker_id,w.name AS worker_name,w.daily_rate,w.percent,
+                                      w.brigade_id,b.name AS brigade_name,o.id AS object_id,
+                                      o.name AS object_name,o.total_sum,o.work_type
+                               FROM workers w JOIN brigades b ON b.id=w.brigade_id
+                               JOIN objects o ON o.brigade_id=w.brigade_id
+                               WHERE w.is_active=1 ORDER BY o.id,w.id""") as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+
+        for row in rows:
+            wid, oid = int(row["worker_id"]), int(row["object_id"])
+            async with db.execute("""SELECT COALESCE(SUM(days),0),COALESCE(SUM(overtime_hours),0),
+                                          COALESCE(SUM(days*COALESCE(daily_rate,?)+overtime_hours*?),0)
+                                   FROM work_logs WHERE worker_id=? AND object_id=?
+                                   AND work_date>=? AND work_date<=?""",
+                                  (int(row["daily_rate"] or 0),ot_rate,wid,oid,start_date,end_date)) as cur:
+                month_days, month_hours, month_wage = await cur.fetchone()
+            month_days, month_hours = float(month_days or 0), float(month_hours or 0)
+            month_wage = int(float(month_wage or 0))
+
+            async with db.execute("""SELECT COALESCE(SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate) + wl.overtime_hours*?),0)
+                                   FROM work_logs wl JOIN workers w ON w.id=wl.worker_id
+                                   WHERE wl.object_id=? AND wl.work_date<=?""", (ot_rate, oid, end_date)) as cur:
+                cumulative_wages = int(float((await cur.fetchone())[0] or 0))
+            async with db.execute("""SELECT COALESCE(SUM(amount),0) FROM expenses
+                                   WHERE object_id=? AND substr(created_at,1,10)<=?""", (oid, end_date)) as cur:
+                cumulative_expenses = int((await cur.fetchone())[0] or 0)
+            if (row["work_type"] or "profit") == "daily" or float(row["percent"] or 0) <= 0:
+                cumulative_share = 0
+            else:
+                cumulative_profit = int(row["total_sum"] or 0) - cumulative_wages - cumulative_expenses
+                cumulative_share = int(max(cumulative_profit, 0) * float(row["percent"]) / 100)
+
+            async with db.execute("""SELECT COALESCE(SUM(amount),0) FROM advances
+                                   WHERE worker_id=? AND object_id=? AND substr(created_at,1,10)<=?""", (wid, oid, end_date)) as cur:
+                cumulative_paid = int((await cur.fetchone())[0] or 0)
+            async with db.execute("""SELECT COALESCE(SUM(amount),0) FROM advances
+                                   WHERE worker_id=? AND object_id=? AND substr(created_at,1,10)>=?
+                                   AND substr(created_at,1,10)<=?""", (wid, oid, start_date, end_date)) as cur:
+                month_paid = int((await cur.fetchone())[0] or 0)
+            async with db.execute("""SELECT cumulative_profit_share FROM monthly_worker_stats
+                                   WHERE worker_id=? AND object_id=? AND month<?
+                                   ORDER BY month DESC LIMIT 1""", (wid, oid, month)) as cur:
+                prior = await cur.fetchone()
+            if prior:
+                prior_share = int(prior[0] or 0)
+            else:
+                async with db.execute("SELECT cumulative_profit_share FROM monthly_profit_baselines WHERE worker_id=? AND object_id=?", (wid,oid)) as cur:
+                    baseline = await cur.fetchone()
+                prior_share = int(baseline[0] or 0) if baseline else 0
+            month_share = cumulative_share - prior_share
+            cumulative_wage_all = int(cumulative_wages)
+            cumulative_balance = cumulative_wage_all + cumulative_share - cumulative_paid
+
+            if not (month_days or month_hours or month_wage or month_share or month_paid or cumulative_balance):
+                continue
+            await db.execute("""INSERT OR IGNORE INTO monthly_worker_stats
+                (month,worker_id,object_id,brigade_id,worker_name,object_name,brigade_name,
+                 days,overtime_hours,wage,profit_share,cumulative_profit_share,paid,cumulative_balance,recorded_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (month,wid,oid,int(row["brigade_id"]),row["worker_name"],row["object_name"],row["brigade_name"],
+                 month_days,month_hours,month_wage,month_share,cumulative_share,month_paid,cumulative_balance,korea_timestamp()))
+        await db.commit()
+
+
+async def monthly_report_text(user_id: int, month: str) -> str | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""SELECT DISTINCT w.id FROM workers w
+                               WHERE w.telegram_id=? AND w.is_active=1""", (user_id,)) as cur:
+            worker_ids = [int(r[0]) for r in await cur.fetchall()]
+        if not worker_ids:
+            return None
+        marks = ",".join("?" for _ in worker_ids)
+        async with db.execute(f"""SELECT * FROM monthly_worker_stats
+                                WHERE month=? AND worker_id IN ({marks})
+                                ORDER BY brigade_name,object_name,worker_name""", (month,*worker_ids)) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+    if not rows:
+        return (f"<b>📅 Статистика за {month}</b>\nЗа этот месяц не было сохранённых рабочих дней, начислений или выплат.")
+    lines = [f"<b>📅 Статистика за {month}</b>"]
+    total_days = total_hours = 0.0
+    total_wage = total_share = total_paid = total_balance = 0
+    for r in rows:
+        lines += ["",f"<b>🏗 {escape(r['object_name'])}</b>",f"Бригада: {escape(r['brigade_name'])}",
+                  f"Рабочие дни: {float(r['days']):g}",f"Сверхурочные: {float(r['overtime_hours']):g} ч",
+                  f"Зарплата за месяц: {int(r['wage']):,} ₩"]
+        if int(r["profit_share"]):
+            lines.append(f"Доля прибыли за месяц: {int(r['profit_share']):+,} ₩")
+        lines += [f"Всего начислено за месяц: {int(r['wage'])+int(r['profit_share']):,} ₩",
+                  f"Получено за месяц: {int(r['paid']):,} ₩",
+                  f"Общий остаток к получению на конец месяца: <b>{int(r['cumulative_balance']):,} ₩</b>"]
+        total_days += float(r["days"]); total_hours += float(r["overtime_hours"])
+        total_wage += int(r["wage"]); total_share += int(r["profit_share"])
+        total_paid += int(r["paid"]); total_balance += int(r["cumulative_balance"])
+    lines += ["","<b>ИТОГО ЗА МЕСЯЦ ПО ВСЕМ ОБЪЕКТАМ</b>",f"Рабочие дни: {total_days:g}",
+              f"Сверхурочные: {total_hours:g} ч",f"Зарплата: {total_wage:,} ₩",
+              f"Доля прибыли: {total_share:+,} ₩",f"Всего начислено: {total_wage+total_share:,} ₩",
+              f"Получено за месяц: {total_paid:,} ₩",f"<b>Общий остаток к получению: {total_balance:,} ₩</b>"]
+    return "\n".join(lines)
+
+
+async def monthly_stats_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT 1 FROM workers WHERE telegram_id=? AND is_active=1 LIMIT 1", (uid,)) as cur:
+            has_profile = await cur.fetchone()
+        async with db.execute("""SELECT DISTINCT s.month FROM monthly_worker_stats s
+                               JOIN workers w ON w.id=s.worker_id
+                               WHERE w.telegram_id=? ORDER BY s.month DESC LIMIT 12""", (uid,)) as cur:
+            months = [r[0] for r in await cur.fetchall()]
+    if has_profile:
+        # Сохраняем прежний обзор по объектам с текущими остатками.
+        await worker_cabinet(update, context)
+    else:
+        await update.message.reply_text(
+            "Личная статистика по зарплате и доле прибыли доступна после привязки вашего Telegram ID к карточке работника. "
+            "Для бригадиров командная месячная сводка будет приходить автоматически.")
+    if not months:
+        await update.message.reply_text(
+            "Помесячная статистика появится после первого сформированного месячного отчёта. "
+            "Отчёты формируются первого числа за предыдущий месяц.",
+            reply_markup=main_keyboard(uid))
+        return
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(m, callback_data=f"mystats_month_{m}")] for m in months])
+    await update.message.reply_text("Выберите месяц для просмотра личной статистики:", reply_markup=kb)
+
+
+async def monthly_stats_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    month = q.data.replace("mystats_month_", "", 1)
+    try:
+        _month_bounds(month)
+    except Exception:
+        await q.answer("Некорректный месяц", show_alert=True)
+        return
+    await q.answer()
+    report = await monthly_report_text(q.from_user.id, month)
+    if not report:
+        await q.edit_message_text("За этот месяц статистика не найдена.")
+        return
+    await q.edit_message_text(report, parse_mode="HTML")
+
+
+async def create_database_backup():
+    """Создаёт ежедневную SQLite-копию на подключённом диске Railway."""
+    import sqlite3
+    from pathlib import Path
+    import os
+    db_path = Path(DB_PATH)
+    if not db_path.exists():
+        return None
+    backup_dir = db_path.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = korea_now().strftime("%Y%m%d_%H%M%S")
+    target = backup_dir / f"brigade_{stamp}.db"
+    def _copy():
+        src = sqlite3.connect(str(db_path))
+        dst = sqlite3.connect(str(target))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close(); src.close()
+    await asyncio.to_thread(_copy)
+    backups = sorted(backup_dir.glob("brigade_*.db"), key=lambda x: x.stat().st_mtime, reverse=True)
+    for old in backups[30:]:
+        try: old.unlink()
+        except OSError: logger.exception("Не удалось удалить старую резервную копию %s", old)
+    logger.info("Создана резервная копия базы: %s", target)
+    return str(target)
+
+
+async def monthly_manager_report_chunks(user_id: int, month: str) -> list[str]:
+    """Формирует месячную командную сводку для бригадиров и главного администратора."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        if is_super(user_id):
+            async with db.execute("SELECT id FROM brigades ORDER BY id") as cur:
+                brigade_ids = [int(r[0]) for r in await cur.fetchall()]
+        else:
+            async with db.execute("SELECT brigade_id FROM user_access WHERE user_id=? AND role='manager' AND is_active=1 ORDER BY brigade_id", (user_id,)) as cur:
+                brigade_ids = [int(r[0]) for r in await cur.fetchall()]
+        if not brigade_ids:
+            return []
+        marks = ",".join("?" for _ in brigade_ids)
+        async with db.execute(f"""SELECT * FROM monthly_worker_stats WHERE month=? AND brigade_id IN ({marks})
+                                ORDER BY brigade_name,object_name,worker_name""", (month,*brigade_ids)) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+    if not rows:
+        return [f"<b>📅 Командная статистика за {month}</b>\nЗа этот месяц в доступных бригадах нет сохранённых начислений."]
+    heading = f"<b>📅 Командная статистика за {month}</b>"
+    blocks = []
+    total_days = total_hours = 0.0
+    total_wage = total_share = total_paid = total_balance = 0
+    for r in rows:
+        wage, share = int(r["wage"]), int(r["profit_share"])
+        blocks.append(
+            f"<b>{escape(r['worker_name'])}</b> · {escape(r['object_name'])}\n"
+            f"Бригада: {escape(r['brigade_name'])}\n"
+            f"Дни: {float(r['days']):g} · Сверхурочные: {float(r['overtime_hours']):g} ч\n"
+            f"Зарплата: {wage:,} ₩ · Доля прибыли: {share:+,} ₩\n"
+            f"Начислено: {wage+share:,} ₩ · Получено: {int(r['paid']):,} ₩\n"
+            f"Остаток к получению: <b>{int(r['cumulative_balance']):,} ₩</b>")
+        total_days += float(r["days"]); total_hours += float(r["overtime_hours"])
+        total_wage += wage; total_share += share; total_paid += int(r["paid"]); total_balance += int(r["cumulative_balance"])
+    footer = (f"<b>ИТОГО ПО КОМАНДЕ</b>\nДни: {total_days:g} · Сверхурочные: {total_hours:g} ч\n"
+              f"Зарплата: {total_wage:,} ₩ · Доля прибыли: {total_share:+,} ₩\n"
+              f"Начислено: {total_wage+total_share:,} ₩ · Получено за месяц: {total_paid:,} ₩\n"
+              f"Остаток по работникам: <b>{total_balance:,} ₩</b>")
+    chunks, current = [], heading
+    for block in blocks:
+        if len(current) + len(block) + 4 > 3400:
+            chunks.append(current)
+            current = heading + "\n(продолжение)"
+        current += "\n\n" + block
+    current += "\n\n" + footer
+    chunks.append(current)
+    return chunks
+
+
+async def deliver_monthly_reports(app: Application):
+    month = _previous_month()
+    await create_monthly_snapshot(month)
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT DISTINCT telegram_id FROM workers WHERE telegram_id IS NOT NULL AND is_active=1") as cur:
+            worker_ids = [int(r[0]) for r in await cur.fetchall()]
+        async with db.execute("SELECT DISTINCT user_id FROM user_access WHERE role='manager' AND is_active=1") as cur:
+            manager_ids = [int(r[0]) for r in await cur.fetchall()]
+    recipient_ids = sorted(set(worker_ids + manager_ids + SUPER_ADMIN_IDS))
+    for uid in recipient_ids:
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT 1 FROM monthly_report_deliveries WHERE month=? AND user_id=?", (month,uid)) as cur:
+                already = await cur.fetchone()
+        if already:
+            continue
+        if is_super(uid) or user_role(uid) == "manager":
+            messages = await monthly_manager_report_chunks(uid, month)
+        else:
+            personal = await monthly_report_text(uid, month)
+            messages = [personal] if personal else []
+        if not messages:
+            continue
+        try:
+            for message in messages:
+                await app.bot.send_message(chat_id=uid, text=message, parse_mode="HTML")
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("INSERT OR IGNORE INTO monthly_report_deliveries(month,user_id,sent_at) VALUES(?,?,?)", (month,uid,korea_timestamp()))
+                await db.commit()
+        except Exception:
+            logger.exception("Не удалось отправить месячный отчёт пользователю %s", uid)
+
+
+async def maintenance_loop(app: Application):
+    """При старте догоняет прошлый месяц, затем ежедневно делает backup и проверяет отчёты."""
+    try:
+        try:
+            await create_database_backup()
+        except Exception:
+            logger.exception("Не удалось создать стартовую резервную копию")
+        try:
+            await deliver_monthly_reports(app)
+        except Exception:
+            logger.exception("Не удалось сформировать/отправить месячные отчёты при запуске")
+        while True:
+            now = korea_now()
+            next_run = now.replace(hour=3, minute=15, second=0, microsecond=0)
+            if next_run <= now:
+                next_run += timedelta(days=1)
+            await asyncio.sleep(max(60, (next_run-now).total_seconds()))
+            try:
+                await create_database_backup()
+            except Exception:
+                logger.exception("Ошибка ежедневного резервного копирования")
+            try:
+                await deliver_monthly_reports(app)
+            except Exception:
+                logger.exception("Ошибка ежедневной проверки месячных отчётов")
+    except asyncio.CancelledError:
+        raise
 
 
 def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
@@ -654,6 +1040,7 @@ def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
         [KeyboardButton("🕘 История операций"), KeyboardButton("📝 Исправить операцию")],
         [KeyboardButton("👷 Работники")],
         [KeyboardButton("🏗️ Объект")],
+        [KeyboardButton("👤 Моя статистика")],
     ]
     has_manager_access = is_super(user_id) or any(
         item.get("role") == "manager" and item.get("is_active")
@@ -788,10 +1175,11 @@ async def object_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # остальные записи и финансовая история остаются в базе без удаления.
         objects = objects[:1]
     if not objects:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("📚 Архив закрытых объектов", callback_data="obj_archive")]])
         if is_admin(update.effective_user.id, context):
-            await update.message.reply_text("В этой бригаде нет открытого объекта. Для нового объекта создайте новую бригаду через «Управление бригадами».")
+            await update.message.reply_text("В этой бригаде нет открытого объекта. Для нового объекта создайте новую бригаду через «Управление бригадами».", reply_markup=kb)
         else:
-            await update.message.reply_text("В вашей бригаде сейчас нет открытых объектов. Обратитесь к бригадиру.")
+            await update.message.reply_text("В вашей бригаде сейчас нет открытых объектов.", reply_markup=kb)
         return
     selected_id = context.user_data.get("selected_object_id")
     selected = next((o for o in objects if o["id"] == selected_id), objects[0])
@@ -804,6 +1192,7 @@ async def object_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if (selected.get("work_type") or "profit") != "daily":
             buttons.append([InlineKeyboardButton("💰 Указать/изменить сумму", callback_data="obj_set_sum")])
     buttons.append([InlineKeyboardButton("📋 Инфо об объекте", callback_data="obj_info")])
+    buttons.append([InlineKeyboardButton("📚 Архив закрытых объектов", callback_data="obj_archive")])
     if is_admin(update.effective_user.id, context):
         buttons.append([InlineKeyboardButton("🔒 Закрыть объект", callback_data="obj_close")])
     # В каждой бригаде один объект. Новый объект создаётся вместе с новой бригадой.
@@ -827,6 +1216,39 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Только бригадир может управлять объектами", show_alert=True)
         return
     await query.answer()
+
+    if data == "obj_archive":
+        bid = get_user_brigade_id(query.from_user.id, context)
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT id,name,closed_at FROM objects WHERE brigade_id=? AND status='closed' ORDER BY closed_at DESC,id DESC LIMIT 30", (bid,)) as cur:
+                archived = await cur.fetchall()
+        if not archived:
+            await query.message.reply_text("В архиве пока нет закрытых объектов.")
+            return
+        buttons = [[InlineKeyboardButton(f"{r['name']} · {str(r['closed_at'] or '')[:10]}", callback_data=f"obj_archive_{r['id']}")] for r in archived]
+        await query.message.reply_text("📚 <b>Архив закрытых объектов</b>\nВыберите объект для просмотра отчёта:", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+        return
+
+    if data.startswith("obj_archive_"):
+        try:
+            archived_id = int(data.rsplit("_",1)[1])
+        except ValueError:
+            await query.answer("Некорректный объект", show_alert=True)
+            return
+        bid = get_user_brigade_id(query.from_user.id, context)
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT name FROM objects WHERE id=? AND brigade_id=? AND status='closed'", (archived_id,bid)) as cur:
+                archived_obj = await cur.fetchone()
+        if not archived_obj:
+            await query.answer("Объект не найден", show_alert=True)
+            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT report_text FROM object_closure_reports WHERE object_id=?", (archived_id,)) as cur:
+                saved_report = await cur.fetchone()
+        report = saved_report[0] if saved_report else await generate_report(archived_id,bid)
+        await query.message.reply_text("📚 <b>Архивный объект</b>\n\n"+report, parse_mode="HTML")
+        return
 
     if data.startswith("obj_select_"):
         try:
@@ -874,11 +1296,38 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "obj_close":
+        obj = await get_active_object(get_user_brigade_id(query.from_user.id, context), context)
+        if not obj:
+            await query.message.reply_text("Нет активного объекта.")
+            return
+        brigade_id = get_user_brigade_id(query.from_user.id, context)
+        workers = await get_workers(brigade_id, active_only=False)
+        unpaid = []
+        async with aiosqlite.connect(DB_PATH) as db:
+            for worker in workers:
+                info = await calculate_worker_object_balance(db, int(worker["id"]), int(obj["id"]))
+                if info and int(info["balance"]) > 0:
+                    unpaid.append((str(worker["name"]), int(info["balance"])))
+            async with db.execute("SELECT COALESCE(SUM(amount),0) FROM receipts WHERE object_id=?", (obj["id"],)) as cur:
+                received = int((await cur.fetchone())[0] or 0)
+            async with db.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE object_id=?", (obj["id"],)) as cur:
+                expenses = int((await cur.fetchone())[0] or 0)
+        remaining = remaining_to_receive(int(obj["total_sum"] or 0), received, expenses)
+        warnings = []
+        if unpaid:
+            warnings.append("<b>Работникам ещё нужно выплатить:</b>\n" + "\n".join(
+                f"• {escape(name)} — {amount:,} ₩" for name, amount in unpaid))
+        if remaining > 0:
+            warnings.append(f"<b>Заказчик ещё должен:</b> {remaining:,} ₩")
+        elif remaining < 0:
+            warnings.append(f"⚠️ Зачтено сверх договора: {abs(remaining):,} ₩")
+        prefix = ("⚠️ <b>Перед закрытием проверьте:</b>\n" + "\n\n".join(warnings) + "\n\n") if warnings else "Все текущие расчёты выглядят завершёнными.\n\n"
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Да, закрыть", callback_data="obj_close_yes")],
+            [InlineKeyboardButton("🔒 Закрыть объект всё равно", callback_data="obj_close_yes")],
             [InlineKeyboardButton("❌ Нет", callback_data="obj_close_no")],
         ])
-        await query.message.reply_text("Закрыть текущий объект?", reply_markup=kb)
+        await query.message.reply_text(prefix + f"Закрыть объект «{escape(str(obj['name']))}»? Закрытие не удалит историю и не выплатит долги автоматически.",
+                                       parse_mode="HTML", reply_markup=kb)
         return
 
     if data == "obj_close_no":
@@ -893,8 +1342,11 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         brigade_id = get_user_brigade_id(update.effective_user.id, context)
         report = await generate_report(obj["id"], brigade_id)
         async with aiosqlite.connect(DB_PATH) as db:
+            closed_at = korea_timestamp()
+            await db.execute("INSERT OR REPLACE INTO object_closure_reports(object_id,report_text,closed_at,closed_by) VALUES(?,?,?,?)",
+                             (int(obj["id"]), report, closed_at, int(update.effective_user.id)))
             await db.execute("UPDATE objects SET status = 'closed', closed_at = ? WHERE id = ?",
-                             (korea_timestamp(), obj["id"]))
+                             (closed_at, obj["id"]))
             await audit_log(db, update, context, obj["id"], "Закрытие объекта", f"Объект {obj['name']} закрыт")
             await db.commit()
             db.row_factory = aiosqlite.Row
@@ -1165,9 +1617,12 @@ async def save_current_day(message, context):
     work_date = context.user_data["work_date"]
     days_val = float(context.user_data["pending_days"])
     async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT daily_rate FROM workers WHERE id=?", (worker_id,)) as cur:
+            rate_row = await cur.fetchone()
+        rate = int(rate_row[0] or 0) if rate_row else 0
         await db.execute(
-            "INSERT INTO work_logs (object_id, worker_id, work_date, days, overtime_hours) VALUES (?, ?, ?, ?, 0)",
-            (object_id, worker_id, work_date, days_val)
+            "INSERT INTO work_logs (object_id, worker_id, work_date, days, daily_rate, overtime_hours) VALUES (?, ?, ?, ?, ?, 0)",
+            (object_id, worker_id, work_date, days_val, rate)
         )
         await db.commit()
     context.user_data.setdefault("day_saved_names", []).append(
@@ -1203,11 +1658,15 @@ async def mark_day_value(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                 AND wx.name=(SELECT name FROM workers WHERE id=?)))
                                ORDER BY wl.id DESC""", (work_date, object_id, worker_id, worker_id, worker_id, worker_id, worker_id)) as cur:
             other_rows = await cur.fetchall()
+        async with db.execute("SELECT daily_rate FROM workers WHERE id=?", (worker_id,)) as cur:
+            rate_row = await cur.fetchone()
+        current_rate = int(rate_row[0] or 0) if rate_row else 0
         if same:
-            await db.execute("UPDATE work_logs SET days=? WHERE id=?", (days_val, same["id"]))
+            await db.execute("UPDATE work_logs SET days=?, daily_rate=COALESCE(daily_rate,?) WHERE id=?",
+                             (days_val,current_rate,same["id"]))
         else:
-            await db.execute("INSERT INTO work_logs (object_id, worker_id, work_date, days, overtime_hours) VALUES (?, ?, ?, ?, 0)",
-                             (object_id, worker_id, work_date, days_val))
+            await db.execute("INSERT INTO work_logs (object_id, worker_id, work_date, days, daily_rate, overtime_hours) VALUES (?, ?, ?, ?, ?, 0)",
+                             (object_id, worker_id, work_date, days_val,current_rate))
         await audit_log(db, update, context, object_id, "Рабочий день",
                         f"Работник {context.user_data['day_worker_name']}; дата {work_date}; {days_val:g} дня")
         await db.commit()
@@ -1242,11 +1701,12 @@ async def mark_overtime(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with aiosqlite.connect(DB_PATH) as db:
             for w in selected_workers:
                 await db.execute(
-                    """INSERT INTO work_logs (object_id, worker_id, work_date, days, overtime_hours)
-                       VALUES (?, ?, ?, 0, ?)
+                    """INSERT INTO work_logs (object_id, worker_id, work_date, days, daily_rate, overtime_hours)
+                       VALUES (?, ?, ?, 0, ?, ?)
                        ON CONFLICT(object_id, worker_id, work_date)
-                       DO UPDATE SET overtime_hours=excluded.overtime_hours""",
-                    (object_id, w["id"], work_date, overtime.get(w["id"], 0))
+                       DO UPDATE SET overtime_hours=excluded.overtime_hours,
+                                     daily_rate=COALESCE(work_logs.daily_rate,excluded.daily_rate)""",
+                    (object_id, w["id"], work_date, int(w.get("daily_rate") or 0), overtime.get(w["id"], 0))
                 )
                 await audit_log(db, update, context, object_id, "Сверхурочные", f"Работник {w['name']}; дата {work_date}; {overtime.get(w['id'], 0):g} ч")
             await db.commit()
@@ -1431,8 +1891,10 @@ async def advance_full_confirm(update: Update, context: ContextTypes.DEFAULT_TYP
         await q.edit_message_text("Данные расчёта устарели. Начните операцию заново.")
         return ConversationHandler.END
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
         info = await calculate_worker_object_balance(db, int(wid), int(oid))
         if not info or info['balance'] <= 0:
+            await db.rollback()
             await q.edit_message_text("Остаток уже изменился. Работник не рассчитан.")
             context.user_data["advance_index"] += 1
             return await advance_show_current(update, context)
@@ -1474,24 +1936,74 @@ async def advance_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ADV_NOTE
 
 
+async def recent_financial_duplicate(db, table: str, object_id: int, amount: int,
+                                     worker_id: int | None = None, category: str | None = None) -> bool:
+    """Проверяет совпадающую запись за последние 45 секунд; таблица выбирается только из фиксированного списка."""
+    allowed = {"advances", "expenses", "receipts"}
+    if table not in allowed:
+        return False
+    cutoff = (korea_now() - timedelta(seconds=45)).isoformat(timespec="seconds")
+    if table == "advances":
+        sql = "SELECT 1 FROM advances WHERE object_id=? AND worker_id=? AND amount=? AND created_at>=? LIMIT 1"
+        args = (object_id, worker_id, amount, cutoff)
+    elif table == "expenses":
+        sql = "SELECT 1 FROM expenses WHERE object_id=? AND category=? AND amount=? AND created_at>=? LIMIT 1"
+        args = (object_id, category, amount, cutoff)
+    else:
+        sql = "SELECT 1 FROM receipts WHERE object_id=? AND amount=? AND created_at>=? LIMIT 1"
+        args = (object_id, amount, cutoff)
+    async with db.execute(sql,args) as cur:
+        return await cur.fetchone() is not None
+
+
 async def advance_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.text == "❌ Отмена":
         context.user_data.pop("amount", None)
+        context.user_data.pop("advance_confirmed", None)
+        context.user_data.pop("pending_advance_note", None)
         return await advance_show_current(update, context)
-    note = "" if update.message.text.strip() in ("Нет", "-", "нет") else update.message.text.strip()
+    confirmed = bool(context.user_data.get("advance_confirmed"))
+    if confirmed:
+        if update.message.text.strip().upper() != "ПОДТВЕРЖДАЮ":
+            await update.message.reply_text("Введите ПОДТВЕРЖДАЮ для продолжения или нажмите «❌ Отмена».")
+            return ADV_NOTE
+        note = context.user_data.pop("pending_advance_note", "")
+        context.user_data.pop("advance_confirmed", None)
+    else:
+        note = "" if update.message.text.strip() in ("Нет", "-", "нет") else update.message.text.strip()
     wid = context.user_data.get("current_advance_worker_id")
     worker_name = context.user_data.get("current_advance_worker_name", str(wid))
     amount = int(context.user_data["amount"])
+    oid = int(context.user_data["object_id"])
     async with aiosqlite.connect(DB_PATH) as db:
+        current_info = await calculate_worker_object_balance(db, int(wid), oid)
+        over_balance = bool(current_info and amount > 0 and amount > int(current_info["balance"]))
+        duplicate = await recent_financial_duplicate(db,"advances",oid,amount,worker_id=int(wid))
+        needs_confirm = (abs(amount) >= 1_000_000 or over_balance or duplicate)
+        if needs_confirm and not confirmed:
+            context.user_data["pending_advance_note"] = note
+            context.user_data["advance_confirmed"] = True
+            warnings = []
+            if abs(amount) >= 1_000_000: warnings.append("сумма составляет не менее 1 000 000 ₩")
+            if over_balance: warnings.append(f"сумма превышает текущий остаток {int(current_info['balance']):,} ₩")
+            if duplicate: warnings.append("похожа на недавно внесённый аванс")
+            await update.message.reply_text(
+                "⚠️ Проверьте операцию: " + "; ".join(warnings) + ".\n"
+                f"Работник: {escape(str(worker_name))}\nСумма: {amount:+,} ₩\n"
+                "Для подтверждения отправьте ПОДТВЕРЖДАЮ. Для отмены нажмите «❌ Отмена».",
+                parse_mode="HTML", reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True))
+            return ADV_NOTE
         await db.execute("INSERT INTO advances (object_id, worker_id, amount, note, created_at) VALUES (?, ?, ?, ?, ?)",
-                         (context.user_data["object_id"], wid, amount, note, korea_timestamp()))
-        await audit_log(db, update, context, context.user_data["object_id"], "Аванс",
+                         (oid, wid, amount, note, korea_timestamp()))
+        await audit_log(db, update, context, oid, "Аванс",
                         f"Работник {worker_name}; сумма {amount:+,} ₩; {note or 'без комментария'}")
         await db.commit()
     brigade_name = await get_brigade_name(get_user_brigade_id(update.effective_user.id, context))
     await notify_worker(wid, f"💰 Изменение аванса\nБригада: <b>{escape(brigade_name)}</b>\nСумма: {amount:+,} ₩\nКомментарий: {escape(note or 'без комментария')}", context)
     context.user_data.setdefault("advance_done_names", []).append(f"💰 {worker_name}: {amount:+,} ₩ — аванс")
     context.user_data.pop("amount", None)
+    context.user_data.pop("pending_advance_note", None)
+    context.user_data.pop("advance_confirmed", None)
     context.user_data["advance_index"] += 1
     await update.message.reply_text(f"✅ Аванс записан для {worker_name}.")
     return await advance_show_current(update, context)
@@ -1548,8 +2060,27 @@ async def expense_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def expense_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.text == "❌ Отмена":
+        context.user_data.pop("expense_confirmed", None)
+        context.user_data.pop("pending_expense_desc", None)
         return await cancel(update, context)
-    desc = "" if update.message.text.strip() in ("Нет", "-", "нет") else update.message.text.strip()
+    confirmed = bool(context.user_data.get("expense_confirmed"))
+    if confirmed:
+        if update.message.text.strip().upper() != "ПОДТВЕРЖДАЮ":
+            await update.message.reply_text("Введите ПОДТВЕРЖДАЮ для проведения расхода или нажмите «❌ Отмена».")
+            return EXP_DESC
+        desc = context.user_data.pop("pending_expense_desc", "")
+        context.user_data.pop("expense_confirmed", None)
+    else:
+        desc = "" if update.message.text.strip() in ("Нет", "-", "нет") else update.message.text.strip()
+    async with aiosqlite.connect(DB_PATH) as db:
+        duplicate = await recent_financial_duplicate(db,"expenses",int(context.user_data["object_id"]),int(context.user_data["amount"]),category=context.user_data["category"])
+    if not confirmed and (int(context.user_data["amount"]) >= 1_000_000 or duplicate):
+        context.user_data["pending_expense_desc"] = desc
+        context.user_data["expense_confirmed"] = True
+        why = "сумма не менее 1 000 000 ₩" if int(context.user_data["amount"]) >= 1_000_000 else "похожа на недавно внесённый расход"
+        await update.message.reply_text(f"⚠️ Проверьте расход: {why}. Сумма {int(context.user_data['amount']):,} ₩. Для подтверждения отправьте ПОДТВЕРЖДАЮ, для отмены нажмите «❌ Отмена».",
+                                        reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True))
+        return EXP_DESC
     cat_names = {"food": "Питание", "transport": "Дорога", "housing": "Проживание",
                  "technician": "Техника", "other": "Другое"}
     async with aiosqlite.connect(DB_PATH) as db:
@@ -2685,15 +3216,18 @@ async def corr_delta(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 (object_id, worker_id, today)
             ) as cur:
                 row = await cur.fetchone()
+            async with db.execute("SELECT daily_rate FROM workers WHERE id=?", (worker_id,)) as rate_cur:
+                rate_row = await rate_cur.fetchone()
+            current_rate = int(rate_row[0] or 0) if rate_row else 0
             if row:
                 await db.execute(
-                    "UPDATE work_logs SET days=? WHERE id=?",
-                    ((row[1] or 0) + applied, row[0])
+                    "UPDATE work_logs SET days=?, daily_rate=COALESCE(daily_rate,?) WHERE id=?",
+                    ((row[1] or 0) + applied, current_rate, row[0])
                 )
             else:
                 await db.execute(
-                    "INSERT INTO work_logs (object_id, worker_id, work_date, days, overtime_hours) VALUES (?, ?, ?, ?, 0)",
-                    (object_id, worker_id, today, applied)
+                    "INSERT INTO work_logs (object_id, worker_id, work_date, days, daily_rate, overtime_hours) VALUES (?, ?, ?, ?, ?, 0)",
+                    (object_id, worker_id, today, applied, current_rate)
                 )
             total = total_before + applied
         else:
@@ -2786,8 +3320,27 @@ async def receipt_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def receipt_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.text == "❌ Отмена":
+        context.user_data.pop("receipt_confirmed", None)
+        context.user_data.pop("pending_receipt_note", None)
         return await cancel(update, context)
-    note = "" if update.message.text.strip() in ("Нет", "-", "нет") else update.message.text.strip()
+    confirmed = bool(context.user_data.get("receipt_confirmed"))
+    if confirmed:
+        if update.message.text.strip().upper() != "ПОДТВЕРЖДАЮ":
+            await update.message.reply_text("Введите ПОДТВЕРЖДАЮ для проведения поступления или нажмите «❌ Отмена».")
+            return RCPT_NOTE
+        note = context.user_data.pop("pending_receipt_note", "")
+        context.user_data.pop("receipt_confirmed", None)
+    else:
+        note = "" if update.message.text.strip() in ("Нет", "-", "нет") else update.message.text.strip()
+    async with aiosqlite.connect(DB_PATH) as db:
+        duplicate = await recent_financial_duplicate(db,"receipts",int(context.user_data["object_id"]),int(context.user_data["amount"]))
+    if not confirmed and (abs(int(context.user_data["amount"])) >= 1_000_000 or duplicate):
+        context.user_data["pending_receipt_note"] = note
+        context.user_data["receipt_confirmed"] = True
+        why = "сумма не менее 1 000 000 ₩" if abs(int(context.user_data["amount"])) >= 1_000_000 else "похоже на недавно внесённое поступление"
+        await update.message.reply_text(f"⚠️ Проверьте поступление: {why}. Сумма {int(context.user_data['amount']):+,} ₩. Для подтверждения отправьте ПОДТВЕРЖДАЮ, для отмены нажмите «❌ Отмена».",
+                                        reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True))
+        return RCPT_NOTE
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "INSERT INTO receipts (object_id, amount, note, created_at) VALUES (?, ?, ?, ?)",
@@ -2884,12 +3437,16 @@ async def overtime_hours(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 (object_id, worker_id, today)
             ) as cur:
                 row = await cur.fetchone()
+            async with db.execute("SELECT daily_rate FROM workers WHERE id=?", (worker_id,)) as rate_cur:
+                rate_row = await rate_cur.fetchone()
+            current_rate = int(rate_row[0] or 0) if rate_row else 0
             if row:
-                await db.execute("UPDATE work_logs SET overtime_hours=? WHERE id=?", ((row[1] or 0) + hours, row[0]))
+                await db.execute("UPDATE work_logs SET overtime_hours=?, daily_rate=COALESCE(daily_rate,?) WHERE id=?",
+                                 ((row[1] or 0) + hours, current_rate, row[0]))
             else:
                 await db.execute(
-                    "INSERT INTO work_logs (object_id, worker_id, work_date, days, overtime_hours) VALUES (?, ?, ?, 0, ?)",
-                    (object_id, worker_id, today, hours)
+                    "INSERT INTO work_logs (object_id, worker_id, work_date, days, daily_rate, overtime_hours) VALUES (?, ?, ?, 0, ?, ?)",
+                    (object_id, worker_id, today, current_rate, hours)
                 )
             async with db.execute("SELECT name FROM workers WHERE id=?", (worker_id,)) as name_cur:
                 worker_row = await name_cur.fetchone()
@@ -3202,7 +3759,9 @@ async def generate_report(object_id: int, brigade_id: int) -> str:
         worker_map = {w["id"]: w for w in workers}
 
         async with db.execute(
-            "SELECT worker_id, SUM(days) as total_days, SUM(overtime_hours) as total_ot FROM work_logs WHERE object_id = ? GROUP BY worker_id",
+            "SELECT wl.worker_id, SUM(wl.days) as total_days, SUM(wl.overtime_hours) as total_ot, "
+            "SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate)) as base_wage "
+            "FROM work_logs wl JOIN workers w ON w.id=wl.worker_id WHERE wl.object_id = ? GROUP BY wl.worker_id",
             (object_id,)
         ) as cur:
             logs = [dict(r) for r in await cur.fetchall()]
@@ -3218,7 +3777,7 @@ async def generate_report(object_id: int, brigade_id: int) -> str:
                 continue
             days = log["total_days"] or 0
             ot = log["total_ot"] or 0
-            base = days * w["daily_rate"]
+            base = int(log.get("base_wage") or 0)
             ot_pay = ot * ot_rate
             amount = int(base + ot_pay)
             wages[wid] = amount
@@ -3490,6 +4049,10 @@ async def set_ot_coeff(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ================== ЗАПУСК ==================
 async def post_init(app: Application):
     await init_db()
+    # Сначала фиксируем предыдущий завершённый месяц; это создаёт начальную точку истории.
+    await create_monthly_snapshot(_previous_month())
+    await ensure_profit_share_baselines()
+    app.create_task(maintenance_loop(app), name="monthly-reports-and-db-backups")
     await app.bot.set_my_commands([
         BotCommand("start", "Открыть главное меню"),
         BotCommand("help", "Помощь по боту"),
@@ -3526,7 +4089,8 @@ def main():
         fallbacks=[MessageHandler(filters.Regex("^❌ Отмена$"), cancel)],
         allow_reentry=True,
     ))
-    app.add_handler(MessageHandler(filters.Regex("^👤 Моя статистика$"), worker_cabinet))
+    app.add_handler(MessageHandler(filters.Regex("^👤 Моя статистика$"), monthly_stats_menu))
+    app.add_handler(CallbackQueryHandler(monthly_stats_callback, pattern=r"^mystats_month_\d{4}-\d{2}$"))
     app.add_handler(MessageHandler(filters.Regex("^🏢 Управление бригадами$"), brigade_manage_menu))
     app.add_handler(MessageHandler(filters.Regex("^👥 Пользователи$"), users_menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, users_id_input), group=1)
@@ -3564,7 +4128,7 @@ def main():
 
     # Объект
     # Общий обработчик объектов (кроме создания и суммы — их ловят ConversationHandler)
-    app.add_handler(CallbackQueryHandler(obj_callback, pattern=r"^obj_(info|close|close_yes|close_no|select_\d+)$"))
+    app.add_handler(CallbackQueryHandler(obj_callback, pattern=r"^obj_(info|close|close_yes|close_no|archive|archive_\d+|select_\d+)$"))
     app.add_handler(CallbackQueryHandler(workers_callback, pattern="^w_(edit|delete|link)$"))
     app.add_handler(CallbackQueryHandler(worker_delete_confirm, pattern="^wdel_"))
 
