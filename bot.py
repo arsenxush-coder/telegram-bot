@@ -67,6 +67,11 @@ def korea_timestamp() -> str:
     # ISO-строка с +09:00; при чтении SQLite переводим и новые, и старые UTC-записи в KST.
     return korea_now().isoformat(timespec="seconds")
 
+
+def remaining_to_receive(total_sum: int, total_received: int, total_expenses: int) -> int:
+    """Остаток договора: стоимость минус денежные поступления и расходы по карте заказчика."""
+    return int(total_sum or 0) - int(total_received or 0) - int(total_expenses or 0)
+
 # Состояния ConversationHandler
 (
     MARK_DATE, MARK_WORKERS, MARK_OVERTIME,
@@ -606,13 +611,14 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             async with db.execute("SELECT COALESCE(SUM(amount),0) FROM receipts WHERE object_id = ?", (obj["id"],)) as cur:
                 received = (await cur.fetchone())[0]
         total = obj["total_sum"] or 0
+        left = remaining_to_receive(total, received, exp)
         text = (
             f"<b>Объект:</b> {obj['name']}\n"
-            f"Сумма: <b>{total:,} ₩</b>\n"
-            f"Получено: <b>{received:,} ₩</b>\n"
-            f"Осталось получить: <b>{total - received:,} ₩</b>\n"
+            f"Сумма договора: <b>{total:,} ₩</b>\n"
+            f"Получено переводами: <b>{received:,} ₩</b>\n"
+            f"Расходы по карте заказчика (зачтены): <b>{exp:,} ₩</b>\n"
+            f"{'Осталось получить' if left >= 0 else 'Зачтено сверх суммы договора'}: <b>{abs(left):,} ₩</b>\n"
             f"Рабочих дней: {days}\n"
-            f"Расходы: {exp:,} ₩\n"
             f"Авансы работникам: {adv:,} ₩"
         )
         await query.message.reply_text(text, parse_mode="HTML")
@@ -1808,12 +1814,18 @@ async def receipt_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
             total_received = (await cur.fetchone())[0]
         async with db.execute("SELECT total_sum FROM objects WHERE id = ?", (context.user_data["object_id"],)) as cur:
             total_sum = (await cur.fetchone())[0] or 0
-    left = total_sum - total_received
+        async with db.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM expenses WHERE object_id = ?",
+            (context.user_data["object_id"],)
+        ) as cur:
+            total_expenses = (await cur.fetchone())[0] or 0
+    left = remaining_to_receive(total_sum, total_received, total_expenses)
     await update.message.reply_text(
         f"✅ Корректировка поступления: {context.user_data['amount']:+,} ₩.\n\n"
-        f"Всего получено: <b>{total_received:,} ₩</b>\n"
+        f"Денежные поступления: <b>{total_received:,} ₩</b>\n"
+        f"Расходы по карте заказчика (зачтены): <b>{total_expenses:,} ₩</b>\n"
         f"Сумма объекта: {total_sum:,} ₩\n"
-        f"Осталось получить: <b>{left:,} ₩</b>",
+        f"{'Осталось получить' if left >= 0 else 'Зачтено сверх суммы договора'}: <b>{abs(left):,} ₩</b>",
         parse_mode="HTML",
         reply_markup=main_keyboard(update.effective_user.id)
     )
@@ -2116,9 +2128,14 @@ async def generate_report(object_id: int, brigade_id: int) -> str:
         if revenue:
             lines.append(f"💰 <b>Сумма объекта:</b> {revenue:,} ₩")
         if total_received or revenue:
-            lines.append(f"💵 <b>Получено от заказчика:</b> {total_received:,} ₩")
+            lines.append(f"💵 <b>Получено переводами:</b> {total_received:,} ₩")
+            lines.append(f"💳 <b>Расходы по карте заказчика (зачтены в оплату):</b> {total_expenses:,} ₩")
             if revenue:
-                lines.append(f"📉 <b>Осталось получить:</b> {revenue - total_received:,} ₩")
+                remaining = remaining_to_receive(revenue, total_received, total_expenses)
+                if remaining >= 0:
+                    lines.append(f"📉 <b>Осталось получить:</b> {remaining:,} ₩")
+                else:
+                    lines.append(f"⚠️ <b>Зачтено сверх суммы договора:</b> {abs(remaining):,} ₩")
         lines.append(f"👷 <b>Зарплаты (всего):</b> {total_wages:,} ₩")
         lines.append(f"🧾 <b>Расходы (всего):</b> {total_expenses:,} ₩")
         cat_names = {"food": "Питание", "transport": "Дорога", "housing": "Проживание", "technician": "Техника", "other": "Другое"}
