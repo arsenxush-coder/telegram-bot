@@ -146,6 +146,15 @@ async def init_db():
                 note TEXT,
                 created_at TEXT DEFAULT (datetime('now','+9 hours'))
             );
+            CREATE TABLE IF NOT EXISTS worker_settlements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                object_id INTEGER NOT NULL,
+                worker_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                settled_at TEXT NOT NULL,
+                settled_by INTEGER NOT NULL,
+                UNIQUE(object_id, worker_id)
+            );
             CREATE TABLE IF NOT EXISTS expenses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 object_id INTEGER NOT NULL,
@@ -555,50 +564,79 @@ async def notify_worker(worker_id: int, text: str, context: ContextTypes.DEFAULT
         logger.exception("Не удалось отправить уведомление работнику %s", worker_id)
 
 
+async def calculate_worker_object_balance(db, worker_id: int, object_id: int):
+    """Возвращает начисления, авансы и остаток конкретного работника на конкретном объекте."""
+    db.row_factory = aiosqlite.Row
+    async with db.execute("""SELECT w.id,w.name,w.daily_rate,w.percent,w.brigade_id,
+                                  o.name AS object_name,o.total_sum,o.work_type,o.status,
+                                  b.name AS brigade_name
+                           FROM workers w JOIN objects o ON o.id=? AND o.brigade_id=w.brigade_id
+                           JOIN brigades b ON b.id=w.brigade_id WHERE w.id=?""", (object_id, worker_id)) as cur:
+        worker = await cur.fetchone()
+    if not worker:
+        return None
+    ot_rate = int(float(await get_setting("ot_rate", str(DEFAULT_OT_RATE))))
+    async with db.execute("SELECT COALESCE(SUM(days),0),COALESCE(SUM(overtime_hours),0) FROM work_logs WHERE worker_id=? AND object_id=?", (worker_id, object_id)) as cur:
+        days, hours = await cur.fetchone()
+    days=float(days or 0); hours=float(hours or 0)
+    wage=int(days*int(worker['daily_rate'] or 0)+hours*ot_rate)
+    share=0
+    if (worker['work_type'] or 'profit') != 'daily' and float(worker['percent'] or 0)>0:
+        async with db.execute("""SELECT COALESCE(SUM(wl.days*w.daily_rate + wl.overtime_hours*?),0)
+                               FROM work_logs wl JOIN workers w ON w.id=wl.worker_id WHERE wl.object_id=?""", (ot_rate,object_id)) as cur:
+            all_wages=int(float((await cur.fetchone())[0] or 0))
+        async with db.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE object_id=?", (object_id,)) as cur:
+            expenses=int((await cur.fetchone())[0] or 0)
+        profit=int(worker['total_sum'] or 0)-all_wages-expenses
+        if profit>0:
+            share=int(profit*float(worker['percent'])/100)
+    async with db.execute("SELECT COALESCE(SUM(amount),0) FROM advances WHERE worker_id=? AND object_id=?", (worker_id,object_id)) as cur:
+        advances=int((await cur.fetchone())[0] or 0)
+    return {"worker_id":worker_id,"worker_name":worker['name'],"object_id":object_id,
+            "object_name":worker['object_name'],"brigade_name":worker['brigade_name'],
+            "days":days,"hours":hours,"wage":wage,"share":share,"advances":advances,
+            "earned":wage+share,"balance":wage+share-advances,"status":worker['status']}
+
+
 async def worker_cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("""SELECT w.id, w.name, w.daily_rate, w.percent, w.brigade_id, b.name AS brigade_name
+        async with db.execute("""SELECT w.id,w.name,w.brigade_id,b.name AS brigade_name
                                FROM workers w JOIN brigades b ON b.id=w.brigade_id
                                WHERE w.telegram_id=? AND w.is_active=1 ORDER BY b.id""", (uid,)) as cur:
-            workers = [dict(r) for r in await cur.fetchall()]
+            workers=[dict(r) for r in await cur.fetchall()]
         if not workers:
             await update.message.reply_text("Карточка работника не привязана. Обратитесь к главному администратору.")
             return
-        ot_rate = int(float(await get_setting("ot_rate", str(DEFAULT_OT_RATE))))
-        lines = ["<b>Моя статистика</b>"]
+        lines=["<b>Моя статистика по объектам</b>"]
+        grand_days=0.0; grand_hours=0.0; grand_earned=0; grand_advances=0; grand_balance=0
+        seen=set()
         for w in workers:
-            async with db.execute("""SELECT wl.object_id, COALESCE(SUM(wl.days),0) AS days,
-                                           COALESCE(SUM(wl.overtime_hours),0) AS hours
-                                   FROM work_logs wl WHERE wl.worker_id=? GROUP BY wl.object_id""", (w['id'],)) as cur:
-                work_rows = await cur.fetchall()
-            total_days = total_hours = own_base = own_share = 0
-            for wr in work_rows:
-                oid = int(wr['object_id']); days=float(wr['days'] or 0); hours=float(wr['hours'] or 0)
-                total_days += days; total_hours += hours
-                own_base += int(days * int(w['daily_rate'] or 0) + hours * ot_rate)
-            # Доля прибыли может начисляться и тогда, когда работник не отмечен в днях объекта.
-            if float(w['percent'] or 0):
-                async with db.execute("SELECT id,total_sum,work_type FROM objects WHERE brigade_id=?", (w['brigade_id'],)) as cur:
-                    brigade_objects = await cur.fetchall()
-                for objrow in brigade_objects:
-                    if (objrow['work_type'] or 'profit') == 'daily':
-                        continue
-                    oid=int(objrow['id']); revenue=int(objrow['total_sum'] or 0)
-                    async with db.execute("SELECT COALESCE(SUM(wl.days*w.daily_rate + wl.overtime_hours*?),0) FROM work_logs wl JOIN workers w ON w.id=wl.worker_id WHERE wl.object_id=?", (ot_rate,oid)) as cur:
-                        all_wages=float((await cur.fetchone())[0] or 0)
-                    async with db.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE object_id=?", (oid,)) as cur:
-                        expenses=int((await cur.fetchone())[0] or 0)
-                    profit=revenue-int(all_wages)-expenses
-                    if profit>0: own_share += int(profit*float(w['percent'])/100)
-            async with db.execute("SELECT COALESCE(SUM(amount),0) FROM advances WHERE worker_id=?", (w['id'],)) as cur:
-                advances=int((await cur.fetchone())[0] or 0)
-            earned=own_base+own_share
-            lines += ["", f"<b>{escape(w['brigade_name'])}</b>", f"Рабочие дни: {total_days:g}",
-                      f"Сверхурочные: {total_hours:g} ч", f"Начислено: {earned:,} ₩",
-                      f"Авансы: {advances:,} ₩", f"Остаток к выплате: {earned-advances:,} ₩"]
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=main_keyboard(uid))
+            async with db.execute("SELECT id,name FROM objects WHERE brigade_id=? ORDER BY id",(w['brigade_id'],)) as cur:
+                objects=await cur.fetchall()
+            for obj in objects:
+                oid=int(obj['id'])
+                if oid in seen: continue
+                seen.add(oid)
+                info=await calculate_worker_object_balance(db,int(w['id']),oid)
+                if not info: continue
+                if not (info['days'] or info['hours'] or info['earned'] or info['advances']): continue
+                async with db.execute("SELECT settled_at FROM worker_settlements WHERE worker_id=? AND object_id=?",(w['id'],oid)) as cur:
+                    settled=await cur.fetchone()
+                lines += ["",f"<b>🏗 {escape(info['object_name'])}</b>",
+                          f"Рабочие дни: {info['days']:g}",f"Сверхурочные: {info['hours']:g} ч",
+                          f"Начислено: {info['earned']:,} ₩",f"Авансы и выплаты: {info['advances']:,} ₩",
+                          f"Остаток к выплате: <b>{info['balance']:,} ₩</b>"]
+                if settled and info['balance']<=0:
+                    lines.append("<i>Полный расчёт произведён, расчёт по объекту закрыт.</i>")
+                elif settled and info['balance']>0:
+                    lines.append("<i>После последнего расчёта появились новые начисления.</i>")
+                grand_days+=info['days']; grand_hours+=info['hours']; grand_earned+=info['earned']; grand_advances+=info['advances']; grand_balance+=info['balance']
+        lines += ["","<b>ИТОГО ПО ВСЕМ ОБЪЕКТАМ</b>",f"Рабочие дни: {grand_days:g}",f"Сверхурочные: {grand_hours:g} ч",
+                  f"Всего начислено: {grand_earned:,} ₩",f"Всего авансов и выплат: {grand_advances:,} ₩",
+                  f"<b>Общий остаток к выплате: {grand_balance:,} ₩</b>"]
+        await update.message.reply_text("\n".join(lines),parse_mode="HTML",reply_markup=main_keyboard(uid))
 
 
 def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
@@ -1233,10 +1271,68 @@ async def advance_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     context.user_data["object_id"] = obj["id"]
     workers = await get_workers(get_user_brigade_id(update.effective_user.id, context))
-    buttons = [[InlineKeyboardButton(w["name"], callback_data=f"adv_{w['id']}")] for w in workers]
-    buttons.append([InlineKeyboardButton("👥 Всем работникам", callback_data="adv_all")])
+    buttons = [[InlineKeyboardButton(w["name"]+" · аванс", callback_data=f"adv_{w['id']}"),
+                InlineKeyboardButton("Полный расчёт", callback_data=f"advfull_{w['id']}")] for w in workers]
+    buttons.append([InlineKeyboardButton("👥 Всем работникам (аванс)", callback_data="adv_all")])
     await update.message.reply_text(f"{brigade_label(update.effective_user.id, context)}\n\nКому скорректировать аванс? Можно выбрать одного или сразу всех работников.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
     return ADV_WORKER
+
+
+async def advance_full_settlement(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query=update.callback_query
+    await query.answer()
+    try: wid=int(query.data.split("_",1)[1])
+    except (ValueError,IndexError):
+        await query.message.reply_text("Не удалось определить работника."); return ADV_WORKER
+    oid=int(context.user_data.get("object_id",0))
+    async with aiosqlite.connect(DB_PATH) as db:
+        info=await calculate_worker_object_balance(db,wid,oid)
+    if not info:
+        await query.message.reply_text("Не удалось найти работника или выбранный объект."); return ADV_WORKER
+    if info['balance']<=0:
+        await query.message.reply_text(f"У {escape(info['worker_name'])} нет положительного остатка к выплате по объекту «{escape(info['object_name'])}».\nТекущий остаток: {info['balance']:,} ₩",parse_mode="HTML")
+        return ADV_WORKER
+    context.user_data['full_settlement_worker_id']=wid
+    context.user_data['full_settlement_amount']=int(info['balance'])
+    await query.message.reply_text(
+        f"<b>Подтвердить полный расчёт?</b>\nРаботник: {escape(info['worker_name'])}\nОбъект: {escape(info['object_name'])}\n"
+        f"Дни: {info['days']:g}\nНачислено: {info['earned']:,} ₩\nАвансы/выплаты: {info['advances']:,} ₩\n"
+        f"<b>К выплате сейчас: {info['balance']:,} ₩</b>\n\nПосле подтверждения эта сумма будет записана как выплата, а работник получит уведомление.",
+        parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Подтвердить полный расчёт",callback_data="advfull_confirm")],
+            [InlineKeyboardButton("❌ Отмена",callback_data="advfull_cancel")]
+        ]))
+    return ADV_WORKER
+
+
+async def advance_full_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query
+    await q.answer()
+    if q.data=="advfull_cancel":
+        context.user_data.pop('full_settlement_worker_id',None); context.user_data.pop('full_settlement_amount',None)
+        await q.edit_message_text("Полный расчёт отменён.")
+        return ADV_WORKER
+    wid=context.user_data.get('full_settlement_worker_id'); amount=context.user_data.get('full_settlement_amount')
+    oid=context.user_data.get('object_id')
+    if not wid or not amount or not oid:
+        await q.edit_message_text("Данные расчёта устарели. Начните операцию заново."); return ConversationHandler.END
+    async with aiosqlite.connect(DB_PATH) as db:
+        # Пересчитываем остаток непосредственно перед записью, чтобы не выплатить устаревшую сумму.
+        info=await calculate_worker_object_balance(db,int(wid),int(oid))
+        if not info or info['balance']<=0:
+            await q.edit_message_text("Остаток уже изменился. Обновите данные и повторите расчёт."); return ConversationHandler.END
+        amount=int(info['balance'])
+        now=korea_timestamp()
+        await db.execute("INSERT INTO advances(object_id,worker_id,amount,note,created_at) VALUES(?,?,?,?,?)",
+                         (oid,wid,amount,"Полный расчёт по объекту",now))
+        await db.execute("INSERT OR REPLACE INTO worker_settlements(object_id,worker_id,amount,settled_at,settled_by) VALUES(?,?,?,?,?)",
+                         (oid,wid,amount,now,int(q.from_user.id)))
+        await audit_log(db,update,context,oid,"Полный расчёт работника",f"{info['worker_name']}; выплачено {amount:,} ₩; объект {info['object_name']}")
+        await db.commit()
+    await notify_worker(int(wid),f"✅ <b>Полный расчёт произведён</b>\nОбъект: <b>{escape(info['object_name'])}</b>\nВыплачено: <b>{amount:,} ₩</b>\nРасчёт по этому объекту закрыт.",context)
+    await q.edit_message_text(f"✅ Полный расчёт завершён.\nРаботник: {escape(info['worker_name'])}\nОбъект: {escape(info['object_name'])}\nВыплачено: {amount:,} ₩",parse_mode="HTML")
+    context.user_data.pop('full_settlement_worker_id',None); context.user_data.pop('full_settlement_amount',None)
+    return ConversationHandler.END
 
 
 async def advance_worker(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3427,7 +3523,11 @@ def main():
     conv_adv = ConversationHandler(
         entry_points=[MessageHandler(filters.Regex("^💰 Аванс работнику$"), advance_start)],
         states={
-            ADV_WORKER: [CallbackQueryHandler(advance_worker, pattern=r"^adv_(all|\d+)$")],
+            ADV_WORKER: [
+                CallbackQueryHandler(advance_full_settlement, pattern=r"^advfull_\d+$"),
+                CallbackQueryHandler(advance_full_confirm, pattern=r"^advfull_(confirm|cancel)$"),
+                CallbackQueryHandler(advance_worker, pattern=r"^adv_(all|\d+)$"),
+            ],
             ADV_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, advance_amount)],
             ADV_NOTE: [MessageHandler(filters.TEXT & ~filters.COMMAND, advance_note)],
         },
