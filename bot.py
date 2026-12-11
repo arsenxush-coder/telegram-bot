@@ -2928,7 +2928,7 @@ async def worker_move_tgid_callback(update: Update, context: ContextTypes.DEFAUL
             ) as cur:
                 rows = await cur.fetchall()
         if not rows:
-            await query.message.reply_text("Нет активных карточек с привязанным Telegram ID.")
+            await query.message.reply_text("Нет карточек с Telegram ID, у которых есть записи о рабочих днях.")
             return
         buttons = [[InlineKeyboardButton(
             f"{name} · {brigade} · ID {wid} · TG {tgid}" + ("" if is_active else " · неактивна"),
