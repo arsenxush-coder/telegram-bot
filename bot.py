@@ -2921,15 +2921,19 @@ async def worker_move_tgid_callback(update: Update, context: ContextTypes.DEFAUL
     if data == "w_move":
         async with aiosqlite.connect(DB_PATH) as db:
             async with db.execute(
-                "SELECT w.id,w.name,b.name,w.telegram_id FROM workers w JOIN brigades b ON b.id=w.brigade_id "
-                "WHERE w.is_active=1 AND w.telegram_id IS NOT NULL ORDER BY b.name,w.name,w.id"
+                "SELECT w.id,w.name,b.name,w.telegram_id,w.is_active FROM workers w JOIN brigades b ON b.id=w.brigade_id "
+                "WHERE w.telegram_id IS NOT NULL "
+                "AND EXISTS (SELECT 1 FROM work_logs wl WHERE wl.worker_id=w.id) "
+                "ORDER BY b.name,w.name,w.id"
             ) as cur:
                 rows = await cur.fetchall()
         if not rows:
-            await query.message.reply_text("Нет активных карточек с привязанным Telegram ID.")
+            await query.message.reply_text("Нет карточек с Telegram ID, у которых есть записи о рабочих днях.")
             return
-        buttons = [[InlineKeyboardButton(f"{name} · {brigade} · ID {wid} · TG {tgid}", callback_data=f"wmove_src_{wid}")]
-                   for wid,name,brigade,tgid in rows]
+        buttons = [[InlineKeyboardButton(
+            f"{name} · {brigade} · ID {wid} · TG {tgid}" + ("" if is_active else " · неактивна"),
+            callback_data=f"wmove_src_{wid}"
+        )] for wid,name,brigade,tgid,is_active in rows]
         buttons.append([InlineKeyboardButton("❌ Отмена", callback_data="wmove_cancel")])
         await query.message.reply_text("Выберите карточку, С КОТОРОЙ нужно перенести Telegram ID:", reply_markup=InlineKeyboardMarkup(buttons))
         return
@@ -2942,8 +2946,8 @@ async def worker_move_tgid_callback(update: Update, context: ContextTypes.DEFAUL
             return
         async with aiosqlite.connect(DB_PATH) as db:
             async with db.execute(
-                "SELECT w.name,b.name,w.telegram_id FROM workers w JOIN brigades b ON b.id=w.brigade_id "
-                "WHERE w.id=? AND w.is_active=1", (source_id,)
+                "SELECT w.name,b.name,w.telegram_id,w.is_active FROM workers w JOIN brigades b ON b.id=w.brigade_id "
+                "WHERE w.id=? AND EXISTS (SELECT 1 FROM work_logs wl WHERE wl.worker_id=w.id)", (source_id,)
             ) as cur:
                 source = await cur.fetchone()
             if not source or source[2] is None:
@@ -2951,7 +2955,9 @@ async def worker_move_tgid_callback(update: Update, context: ContextTypes.DEFAUL
                 return
             async with db.execute(
                 "SELECT w.id,w.name,b.name FROM workers w JOIN brigades b ON b.id=w.brigade_id "
-                "WHERE w.is_active=1 AND w.id<>? AND w.telegram_id IS NULL ORDER BY b.name,w.name,w.id",
+                "WHERE w.is_active=1 AND w.id<>? AND w.telegram_id IS NULL "
+                "AND EXISTS (SELECT 1 FROM work_logs wl WHERE wl.worker_id=w.id) "
+                "ORDER BY b.name,w.name,w.id",
                 (source_id,)
             ) as cur:
                 targets = await cur.fetchall()
@@ -2982,7 +2988,8 @@ async def worker_move_tgid_callback(update: Update, context: ContextTypes.DEFAUL
             return
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("BEGIN IMMEDIATE")
-            async with db.execute("SELECT name,brigade_id,telegram_id FROM workers WHERE id=? AND is_active=1", (source_id,)) as cur:
+            async with db.execute("SELECT name,brigade_id,telegram_id FROM workers WHERE id=? "
+                "AND EXISTS (SELECT 1 FROM work_logs wl WHERE wl.worker_id=workers.id)", (source_id,)) as cur:
                 source = await cur.fetchone()
             async with db.execute("SELECT name,brigade_id,telegram_id FROM workers WHERE id=? AND is_active=1", (target_id,)) as cur:
                 target = await cur.fetchone()
@@ -2993,15 +3000,6 @@ async def worker_move_tgid_callback(update: Update, context: ContextTypes.DEFAUL
             if target[2] is not None:
                 await db.rollback()
                 await query.message.reply_text("У целевой карточки уже есть Telegram ID. Перенос отменён.")
-                return
-            async with db.execute("SELECT COUNT(*) FROM workers WHERE telegram_id=? AND is_active=1", (source[2],)) as cur:
-                linked_count = (await cur.fetchone())[0]
-            if linked_count != 1:
-                await db.rollback()
-                await query.message.reply_text(
-                    f"Этот Telegram ID привязан к {linked_count} активным карточкам. "
-                    "Автоматический перенос остановлен без изменений, чтобы не затронуть другие привязки."
-                )
                 return
             await db.execute("UPDATE workers SET telegram_id=NULL WHERE id=? AND telegram_id=?", (source_id, source[2]))
             await db.execute("UPDATE workers SET telegram_id=? WHERE id=? AND telegram_id IS NULL", (source[2], target_id))
