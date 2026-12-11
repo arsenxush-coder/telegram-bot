@@ -4408,7 +4408,7 @@ def main():
     # Общий обработчик объектов (кроме создания и суммы — их ловят ConversationHandler)
     app.add_handler(CallbackQueryHandler(obj_callback, pattern=r"^obj_(info|close|close_yes|close_no|archive|archive_\d+|select_\d+)$"))
     app.add_handler(CallbackQueryHandler(workers_callback, pattern="^w_(edit|delete|link|move)$"))
-    app.add_handler(CallbackQueryHandler(worker_move_tgid_callback, pattern=r"^wmove_(src_\\d+|dst_\\d+|cancel)$"))
+    app.add_handler(CallbackQueryHandler(worker_move_tgid_callback, pattern=r"^wmove_(src_\d+|dst_\d+|cancel)$"))
     app.add_handler(CallbackQueryHandler(worker_delete_confirm, pattern="^wdel_"))
 
     # Корректировка дней
