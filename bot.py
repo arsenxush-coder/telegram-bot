@@ -1169,6 +1169,7 @@ def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
         [KeyboardButton("🕘 История операций"), KeyboardButton("📝 Исправить операцию")],
         [KeyboardButton("👷 Работники")],
         [KeyboardButton("🏗️ Объект")],
+        [KeyboardButton("📚 История объектов")],
         [KeyboardButton("👤 Моя статистика")],
     ]
     has_manager_access = is_super(user_id) or any(
