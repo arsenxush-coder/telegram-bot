@@ -584,15 +584,15 @@ async def access_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.callback_query.answer("Доступ запрещён", show_alert=True)
         raise ApplicationHandlerStop
     if user_role(user.id) == "worker":
-        allowed_text = {"👤 Моя статистика", "ℹ️ Помощь"}
+        allowed_text = {"👤 Моя статистика", "📚 История объектов", "ℹ️ Помощь"}
         if update.message and update.message.text and (update.message.text.startswith("/start") or update.message.text.startswith("/help") or update.message.text in allowed_text):
             return
         if update.callback_query:
-            if update.callback_query.data and update.callback_query.data.startswith("mystats_month_"):
+            if update.callback_query.data and (update.callback_query.data.startswith("mystats_month_") or update.callback_query.data.startswith("hist_obj_")):
                 return
             await update.callback_query.answer("Работникам доступен только просмотр собственной статистики", show_alert=True)
         elif update.message:
-            await update.message.reply_text("Вам доступен только раздел «Моя статистика».", reply_markup=main_keyboard(user.id))
+            await update.message.reply_text("Вам доступны только личная статистика и история объектов.", reply_markup=main_keyboard(user.id))
         raise ApplicationHandlerStop
 
 
@@ -646,45 +646,174 @@ async def calculate_worker_object_balance(db, worker_id: int, object_id: int):
 
 
 async def worker_cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    """Текущая статистика без уже закрытых расчётов."""
+    uid=update.effective_user.id
     async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute("""SELECT w.id,w.name,w.brigade_id,b.name AS brigade_name
-                               FROM workers w JOIN brigades b ON b.id=w.brigade_id
-                               WHERE w.telegram_id=? AND w.is_active=1 ORDER BY b.id""", (uid,)) as cur:
+        db.row_factory=aiosqlite.Row
+        async with db.execute("""SELECT w.id,w.name,w.brigade_id,b.name AS brigade_name FROM workers w
+            JOIN brigades b ON b.id=w.brigade_id WHERE w.telegram_id=? AND w.is_active=1 ORDER BY b.id""",(uid,)) as cur:
             workers=[dict(r) for r in await cur.fetchall()]
         if not workers:
-            await update.message.reply_text("Карточка работника не привязана. Обратитесь к главному администратору.")
-            return
-        lines=["<b>Моя статистика по объектам</b>"]
-        grand_days=0.0; grand_hours=0.0; grand_wage=0; grand_share=0; grand_earned=0; grand_advances=0; grand_balance=0
-        seen=set()
+            await update.message.reply_text("Карточка работника не привязана. Обратитесь к главному администратору.");return
+        lines=["<b>Моя текущая статистика</b>"]
+        days=hours=0.0; wage=share=earned=paid=balance=after=0; seen=set()
         for w in workers:
-            async with db.execute("SELECT id,name FROM objects WHERE brigade_id=? ORDER BY id",(w['brigade_id'],)) as cur:
+            async with db.execute("SELECT id,name FROM objects WHERE brigade_id=? ORDER BY id",(w["brigade_id"],)) as cur:
                 objects=await cur.fetchall()
             for obj in objects:
-                oid=int(obj['id'])
+                oid=int(obj["id"])
                 if oid in seen: continue
-                seen.add(oid)
-                info=await calculate_worker_object_balance(db,int(w['id']),oid)
-                if not info: continue
-                if not (info['days'] or info['hours'] or info['earned'] or info['advances']): continue
-                async with db.execute("SELECT settled_at FROM worker_settlements WHERE worker_id=? AND object_id=?",(w['id'],oid)) as cur:
+                seen.add(oid); info=await calculate_worker_object_balance(db,int(w["id"]),oid)
+                if not info or not (info["days"] or info["hours"] or info["earned"] or info["advances"]): continue
+                async with db.execute("SELECT settled_at FROM worker_settlements WHERE worker_id=? AND object_id=?",(w["id"],oid)) as cur:
                     settled=await cur.fetchone()
-                lines += ["",f"<b>🏗 {escape(info['object_name'])}</b>",
-                          f"Рабочие дни: {info['days']:g}",f"Сверхурочные: {info['hours']:g} ч",
-                          f"Зарплата: {info['wage']:,} ₩",f"Доля прибыли: {info['share']:,} ₩",
-                          f"Всего начислено: {info['earned']:,} ₩",f"Авансы и выплаты: {info['advances']:,} ₩",
-                          f"Остаток к выплате: <b>{info['balance']:,} ₩</b>"]
-                if settled and info['balance']<=0:
-                    lines.append("<i>Полный расчёт произведён, расчёт по объекту закрыт.</i>")
-                elif settled and info['balance']>0:
-                    lines.append("<i>После последнего расчёта появились новые начисления.</i>")
-                grand_days+=info['days']; grand_hours+=info['hours']; grand_wage+=info['wage']; grand_share+=info['share']; grand_earned+=info['earned']; grand_advances+=info['advances']; grand_balance+=info['balance']
-        lines += ["","<b>ИТОГО ПО ВСЕМ ОБЪЕКТАМ</b>",f"Рабочие дни: {grand_days:g}",f"Сверхурочные: {grand_hours:g} ч",
-                  f"Зарплата: {grand_wage:,} ₩",f"Доля прибыли: {grand_share:,} ₩",f"Всего начислено: {grand_earned:,} ₩",f"Всего авансов и выплат: {grand_advances:,} ₩",
-                  f"<b>Общий остаток к выплате: {grand_balance:,} ₩</b>"]
+                if settled:
+                    if int(info["balance"])<=0: continue
+                    lines += ["",f"<b>🏗 {escape(info['object_name'])}</b>","<i>Новые начисления после предыдущего полного расчёта.</i>",
+                              f"<b>Новый остаток: {int(info['balance']):,} ₩</b>"]
+                    after+=int(info["balance"]);balance+=int(info["balance"]);continue
+                lines += ["",f"<b>🏗 {escape(info['object_name'])}</b>",f"Рабочие дни: {info['days']:g}",
+                    f"Сверхурочные: {info['hours']:g} ч",f"Зарплата: {info['wage']:,} ₩",
+                    f"Доля прибыли: {info['share']:,} ₩",f"Всего начислено: {info['earned']:,} ₩",
+                    f"Авансы и выплаты: {info['advances']:,} ₩",f"Остаток к выплате: <b>{info['balance']:,} ₩</b>"]
+                days+=info["days"];hours+=info["hours"];wage+=info["wage"];share+=info["share"]
+                earned+=info["earned"];paid+=info["advances"];balance+=info["balance"]
+        if len(lines)==1: lines.append("\nНет открытых начислений. Завершённые расчёты доступны в истории объектов.")
+        lines += ["","<b>ИТОГО ПО НЕЗАКРЫТЫМ РАСЧЁТАМ</b>",f"Рабочие дни: {days:g}",f"Сверхурочные: {hours:g} ч",
+            f"Зарплата: {wage:,} ₩",f"Доля прибыли: {share:,} ₩",f"Всего начислено: {earned:,} ₩",f"Авансы и выплаты: {paid:,} ₩"]
+        if after: lines.append(f"Новые начисления после прежних расчётов: {after:,} ₩")
+        lines.append(f"<b>Общий остаток к выплате: {balance:,} ₩</b>")
         await update.message.reply_text("\n".join(lines),parse_mode="HTML",reply_markup=main_keyboard(uid))
+
+
+
+async def history_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid=update.effective_user.id; worker_mode=user_role(uid,context)=="worker"
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory=aiosqlite.Row
+        if worker_mode:
+            async with db.execute("""SELECT DISTINCT o.id,o.name,o.closed_at,b.name AS brigade_name FROM objects o
+                JOIN brigades b ON b.id=o.brigade_id JOIN workers w ON w.brigade_id=o.brigade_id
+                WHERE w.telegram_id=? AND w.is_active=1 AND o.status='closed'
+                AND (EXISTS(SELECT 1 FROM work_logs x WHERE x.object_id=o.id AND x.worker_id=w.id)
+                OR EXISTS(SELECT 1 FROM advances x WHERE x.object_id=o.id AND x.worker_id=w.id)
+                OR EXISTS(SELECT 1 FROM worker_settlements x WHERE x.object_id=o.id AND x.worker_id=w.id))
+                ORDER BY o.closed_at DESC,o.id DESC LIMIT 100""",(uid,)) as cur: rows=await cur.fetchall()
+        elif is_super(uid):
+            async with db.execute("""SELECT o.id,o.name,o.closed_at,b.name AS brigade_name FROM objects o JOIN brigades b ON b.id=o.brigade_id
+                WHERE o.status='closed' ORDER BY o.closed_at DESC,o.id DESC LIMIT 100""") as cur: rows=await cur.fetchall()
+        else:
+            allowed=_active_user_brigades(uid)
+            if not allowed: rows=[]
+            else:
+                marks=",".join("?" for _ in allowed)
+                async with db.execute(f"""SELECT o.id,o.name,o.closed_at,b.name AS brigade_name FROM objects o JOIN brigades b ON b.id=o.brigade_id
+                    WHERE o.status='closed' AND o.brigade_id IN ({marks}) ORDER BY o.closed_at DESC,o.id DESC LIMIT 100""",allowed) as cur:
+                    rows=await cur.fetchall()
+    if not rows:
+        await update.message.reply_text("Закрытых объектов в доступной вам истории пока нет.",reply_markup=main_keyboard(uid));return
+    kb=InlineKeyboardMarkup([[InlineKeyboardButton(f"{r['name']} · {str(r['closed_at'] or '')[:10]} · {r['brigade_name']}"[:60],
+        callback_data=f"hist_obj_{int(r['id'])}")] for r in rows])
+    await update.message.reply_text("📚 <b>История закрытых объектов</b>\nВыберите объект:",parse_mode="HTML",reply_markup=kb)
+
+
+async def history_object_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query
+    try: oid=int(q.data.rsplit("_",1)[1])
+    except (ValueError,IndexError): await q.answer("Некорректный объект",show_alert=True);return
+    uid=q.from_user.id; worker_mode=user_role(uid,context)=="worker"
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory=aiosqlite.Row
+        async with db.execute("""SELECT o.id,o.name,o.brigade_id,o.closed_at,b.name AS brigade_name FROM objects o
+            JOIN brigades b ON b.id=o.brigade_id WHERE o.id=? AND o.status='closed'""",(oid,)) as cur: obj=await cur.fetchone()
+        if not obj: await q.answer("Объект не найден или не закрыт",show_alert=True);return
+        if worker_mode:
+            async with db.execute("SELECT id FROM workers WHERE telegram_id=? AND brigade_id=? AND is_active=1",(uid,int(obj["brigade_id"]))) as cur:
+                worker=await cur.fetchone()
+            if not worker: await q.answer("Нет доступа",show_alert=True);return
+            wid=int(worker["id"])
+            async with db.execute("""SELECT 1 FROM work_logs WHERE object_id=? AND worker_id=?
+                UNION SELECT 1 FROM advances WHERE object_id=? AND worker_id=?
+                UNION SELECT 1 FROM worker_settlements WHERE object_id=? AND worker_id=? LIMIT 1""",(oid,wid,oid,wid,oid,wid)) as cur:
+                if not await cur.fetchone(): await q.answer("Нет личных данных",show_alert=True);return
+            info=await calculate_worker_object_balance(db,wid,oid)
+            async with db.execute("SELECT amount,settled_at FROM worker_settlements WHERE object_id=? AND worker_id=?",(oid,wid)) as cur:
+                settled=await cur.fetchone()
+            await q.answer()
+            report=(f"<b>📚 {escape(obj['name'])}</b>\nБригада: {escape(obj['brigade_name'])}\nЗакрыт: {escape(str(obj['closed_at'] or 'не указано'))}\n\n"
+                f"Рабочие дни: {info['days']:g}\nСверхурочные: {info['hours']:g} ч\nЗарплата: {info['wage']:,} ₩\n"
+                f"Доля прибыли: {info['share']:,} ₩\nВсего начислено: {info['earned']:,} ₩\nАвансы и выплаты: {info['advances']:,} ₩\n"
+                f"Остаток: <b>{info['balance']:,} ₩</b>")
+            report+=f"\n\nПолный расчёт отмечен: {escape(str(settled['settled_at']))}; сумма {int(settled['amount']):,} ₩" if settled else "\n\nПолный расчёт в системе не отмечен."
+            await q.message.reply_text(report,parse_mode="HTML");return
+        if not is_super(uid) and int(obj["brigade_id"]) not in _active_user_brigades(uid):
+            await q.answer("Нет доступа к этой бригаде",show_alert=True);return
+        await q.answer()
+        async with db.execute("SELECT id FROM workers WHERE brigade_id=? ORDER BY id",(int(obj["brigade_id"]),)) as cur: workers=await cur.fetchall()
+        lines=[f"<b>📚 {escape(obj['name'])}</b>",f"Бригада: {escape(obj['brigade_name'])}",f"Закрыт: {escape(str(obj['closed_at'] or 'не указано'))}","","<b>Расчёты по работникам</b>"]
+        buttons=[]
+        for w in workers:
+            wid=int(w["id"]);info=await calculate_worker_object_balance(db,wid,oid)
+            if not info or not (info["days"] or info["hours"] or info["earned"] or info["advances"]):continue
+            async with db.execute("SELECT 1 FROM worker_settlements WHERE object_id=? AND worker_id=?",(oid,wid)) as cur:settled=await cur.fetchone()
+            lines.append(f"\n<b>{escape(info['worker_name'])}</b>: начислено {info['earned']:,} ₩; выплаты {info['advances']:,} ₩; остаток {info['balance']:,} ₩; {'расчёт отмечен' if settled else 'расчёт не отмечен'}")
+            if not settled or int(info["balance"])>0:
+                buttons.append([InlineKeyboardButton(f"Отметить полный расчёт: {info['worker_name']}"[:60],callback_data=f"hist_settle_{oid}_{wid}")])
+        if not buttons:lines.append("\nВсе расчёты уже отмечены.")
+        await q.message.reply_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons) if buttons else None)
+
+
+async def history_settlement_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query
+    try:oid,wid=(int(x) for x in q.data.split("_")[-2:])
+    except (ValueError,IndexError):await q.answer("Некорректные данные",show_alert=True);return
+    if not is_admin(q.from_user.id,context):await q.answer("Недостаточно прав",show_alert=True);return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory=aiosqlite.Row
+        async with db.execute("SELECT brigade_id,name,status FROM objects WHERE id=?",(oid,)) as cur:obj=await cur.fetchone()
+        if not obj or obj["status"]!="closed":await q.answer("Только закрытый объект",show_alert=True);return
+        if not is_super(q.from_user.id) and int(obj["brigade_id"]) not in _active_user_brigades(q.from_user.id):
+            await q.answer("Нет доступа",show_alert=True);return
+        async with db.execute("SELECT name FROM workers WHERE id=? AND brigade_id=?",(wid,int(obj["brigade_id"]))) as cur:worker=await cur.fetchone()
+        if not worker:await q.answer("Работник не найден",show_alert=True);return
+        info=await calculate_worker_object_balance(db,wid,oid)
+        async with db.execute("SELECT 1 FROM worker_settlements WHERE object_id=? AND worker_id=?",(oid,wid)) as cur:settled=await cur.fetchone()
+        if settled and int(info["balance"])<=0:await q.answer("Расчёт уже отмечен",show_alert=True);return
+        amount=max(0,int(info["balance"]))
+        await q.answer()
+        await q.message.reply_text(f"<b>Подтвердить исторический полный расчёт?</b>\nОбъект: {escape(obj['name'])}\nРаботник: {escape(worker['name'])}\nОстаток: <b>{int(info['balance']):,} ₩</b>\n"
+            +(f"Будет записана историческая выплата {amount:,} ₩." if amount else "Дополнительная выплата не будет записана, так как остаток не положительный."),
+            parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("Подтвердить",callback_data=f"hist_settle_yes_{oid}_{wid}")],
+                [InlineKeyboardButton("Отмена",callback_data=f"hist_settle_no_{oid}_{wid}")]]))
+
+
+async def history_settlement_confirm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query;parts=q.data.split("_")
+    try:action,oid,wid=parts[-3],int(parts[-2]),int(parts[-1])
+    except (ValueError,IndexError):await q.answer("Некорректные данные",show_alert=True);return
+    if not is_admin(q.from_user.id,context):await q.answer("Недостаточно прав",show_alert=True);return
+    await q.answer()
+    if action=="no":await q.edit_message_text("Исторический расчёт не изменён.");return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory=aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("SELECT brigade_id,status FROM objects WHERE id=?",(oid,)) as cur:obj=await cur.fetchone()
+        if not obj or obj["status"]!="closed":await db.rollback();await q.edit_message_text("Объект не найден или не закрыт.");return
+        if not is_super(q.from_user.id) and int(obj["brigade_id"]) not in _active_user_brigades(q.from_user.id):
+            await db.rollback();await q.edit_message_text("Нет доступа к этой бригаде.");return
+        info=await calculate_worker_object_balance(db,wid,oid)
+        if not info:await db.rollback();await q.edit_message_text("Не удалось пересчитать остаток.");return
+        amount=max(0,int(info["balance"]));now=korea_timestamp()
+        if amount:await db.execute("INSERT INTO advances(object_id,worker_id,amount,note,created_at) VALUES(?,?,?,?,?)",
+            (oid,wid,amount,"Исторический полный расчёт, подтверждённый администратором",now))
+        await db.execute("""INSERT OR REPLACE INTO worker_settlements(object_id,worker_id,amount,settled_at,settled_by) VALUES(?,?,?,?,?)""",
+            (oid,wid,amount,now,int(q.from_user.id)))
+        await audit_log(db,update,context,oid,"Исторический полный расчёт",f"{info['worker_name']}; отмечено {amount:,} ₩; объект {info['object_name']}")
+        await db.commit()
+    await notify_worker(wid,f"📚 <b>Исторический расчёт подтверждён</b>\nОбъект: <b>{escape(info['object_name'])}</b>\nСумма: {amount:,} ₩",context)
+    await q.edit_message_text(f"Исторический полный расчёт отмечен: {escape(info['worker_name'])} — {amount:,} ₩.",parse_mode="HTML")
+
 
 
 def _month_bounds(month: str):
@@ -1027,7 +1156,7 @@ async def maintenance_loop(app: Application):
 
 def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
     if user_role(user_id) == "worker":
-        return ReplyKeyboardMarkup([[KeyboardButton("👤 Моя статистика")], [KeyboardButton("ℹ️ Помощь")]], resize_keyboard=True)
+        return ReplyKeyboardMarkup([[KeyboardButton("👤 Моя статистика")], [KeyboardButton("📚 История объектов")], [KeyboardButton("ℹ️ Помощь")]], resize_keyboard=True)
     active_bid = ACTIVE_BRIGADE_BY_USER.get(user_id, 1)
     active_name = BRIGADE_NAME_CACHE.get(active_bid, f"Бригада {active_bid}")
     buttons = [
@@ -1110,56 +1239,39 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def switch_brigade_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if is_super(uid):
-        async with aiosqlite.connect(DB_PATH) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute("SELECT id, name FROM brigades ORDER BY id") as cur:
-                rows = await cur.fetchall()
-    else:
-        allowed = _active_user_brigades(uid)
-        if len(allowed) < 2:
-            await update.message.reply_text("У вас доступ только к одной бригаде.")
-            return
-        placeholders = ",".join("?" for _ in allowed)
-        async with aiosqlite.connect(DB_PATH) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(f"SELECT id, name FROM brigades WHERE id IN ({placeholders}) ORDER BY id", allowed) as cur:
-                rows = await cur.fetchall()
-    buttons = [[InlineKeyboardButton(r["name"], callback_data=f"swbrig_{r['id']}")] for r in rows]
-    cur_id = get_user_brigade_id(uid, context)
-    cur_name = await get_brigade_name(cur_id)
-    await update.message.reply_text(
-        f"Сейчас выбрана бригада: <b>{cur_name}</b>\nВыберите другую:",
-        reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML"
-    )
+    uid=update.effective_user.id
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory=aiosqlite.Row
+        if is_super(uid):
+            async with db.execute("""SELECT b.id,b.name FROM brigades b WHERE EXISTS(
+                SELECT 1 FROM objects o WHERE o.brigade_id=b.id AND o.status='open') ORDER BY b.id""") as cur:rows=await cur.fetchall()
+        else:
+            allowed=_active_user_brigades(uid)
+            if not allowed:rows=[]
+            else:
+                marks=",".join("?" for _ in allowed)
+                async with db.execute(f"""SELECT b.id,b.name FROM brigades b WHERE b.id IN ({marks}) AND EXISTS(
+                    SELECT 1 FROM objects o WHERE o.brigade_id=b.id AND o.status='open') ORDER BY b.id""",allowed) as cur:rows=await cur.fetchall()
+    if len(rows)<2:
+        await update.message.reply_text("Доступна только одна активная бригада. Закрытые объекты находятся в «📚 История объектов».");return
+    kb=InlineKeyboardMarkup([[InlineKeyboardButton(r["name"],callback_data=f"swbrig_{r['id']}")] for r in rows])
+    name=await get_brigade_name(get_user_brigade_id(uid,context))
+    await update.message.reply_text(f"Сейчас выбрана бригада: <b>{name}</b>\nВыберите другую активную бригаду:",reply_markup=kb,parse_mode="HTML")
 
 
 async def switch_brigade_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    uid = query.from_user.id
-    try:
-        bid = int(query.data.split("_", 1)[1])
-    except (ValueError, IndexError):
-        await query.message.reply_text("Не удалось определить бригаду.")
-        return
+    q=update.callback_query;uid=q.from_user.id
+    try:bid=int(q.data.split("_",1)[1])
+    except (ValueError,IndexError):await q.answer("Не удалось определить бригаду.",show_alert=True);return
     if not is_super(uid) and bid not in _active_user_brigades(uid):
-        await query.answer("У вас нет доступа к этой бригаде", show_alert=True)
-        return
-    await query.answer()
+        await q.answer("У вас нет доступа к этой бригаде",show_alert=True);return
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT 1 FROM brigades WHERE id = ?", (bid,)) as cur:
-            if not await cur.fetchone():
-                await query.message.reply_text("Такая бригада не найдена.")
-                return
-    context.user_data["active_brigade_id"] = bid
-    ACTIVE_BRIGADE_BY_USER[uid] = bid
-    context.user_data.pop("selected_object_id", None)
-    name = await get_brigade_name(bid)
-    await query.message.reply_text(
-        f"✅ Переключено на бригаду: <b>{name}</b>",
-        parse_mode="HTML", reply_markup=main_keyboard(uid)
-    )
+        async with db.execute("""SELECT 1 FROM brigades b WHERE b.id=? AND EXISTS(
+            SELECT 1 FROM objects o WHERE o.brigade_id=b.id AND o.status='open')""",(bid,)) as cur:
+            if not await cur.fetchone():await q.answer("Эта бригада закрыта. Откройте данные через историю объектов.",show_alert=True);return
+    await q.answer();context.user_data["active_brigade_id"]=bid;ACTIVE_BRIGADE_BY_USER[uid]=bid
+    context.user_data.pop("selected_object_id",None);name=await get_brigade_name(bid)
+    await q.message.reply_text(f"✅ Переключено на бригаду: <b>{name}</b>",parse_mode="HTML",reply_markup=main_keyboard(uid))
 
 
 # ================== ОБЪЕКТ ==================
@@ -4091,6 +4203,10 @@ def main():
     ))
     app.add_handler(MessageHandler(filters.Regex("^👤 Моя статистика$"), monthly_stats_menu))
     app.add_handler(CallbackQueryHandler(monthly_stats_callback, pattern=r"^mystats_month_\d{4}-\d{2}$"))
+    app.add_handler(MessageHandler(filters.Regex("^📚 История объектов$"), history_menu))
+    app.add_handler(CallbackQueryHandler(history_object_callback, pattern=r"^hist_obj_\d+$"))
+    app.add_handler(CallbackQueryHandler(history_settlement_callback, pattern=r"^hist_settle_\d+_\d+$"))
+    app.add_handler(CallbackQueryHandler(history_settlement_confirm_callback, pattern=r"^hist_settle_(yes|no)_\d+_\d+$"))
     app.add_handler(MessageHandler(filters.Regex("^🏢 Управление бригадами$"), brigade_manage_menu))
     app.add_handler(MessageHandler(filters.Regex("^👥 Пользователи$"), users_menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, users_id_input), group=1)
@@ -4153,6 +4269,7 @@ def main():
             MARK_DAY_CONFIRM: [CallbackQueryHandler(mark_workers_callback, pattern="^wd_cross_")],
         },
         fallbacks=[MessageHandler(filters.Regex("^❌ Отмена$"), cancel)],
+        allow_reentry=True,
     )
     app.add_handler(conv_mark)
 
