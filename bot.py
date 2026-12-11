@@ -2839,6 +2839,7 @@ async def workers_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("➕ Добавить", callback_data="w_add")],
             [InlineKeyboardButton("✏️ Изменить ставку/%", callback_data="w_edit")],
             [InlineKeyboardButton("🔗 Привязать Telegram ID", callback_data="w_link")],
+            [InlineKeyboardButton("↔️ Перенести Telegram ID", callback_data="w_move")],
             [InlineKeyboardButton("🗑 Удалить работника", callback_data="w_delete")],
         ])
     await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
@@ -2871,6 +2872,9 @@ async def workers_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Управлять списком работников может только главный администратор", show_alert=True)
         return
     await query.answer()
+    if query.data == "w_move":
+        await worker_move_tgid_callback(update, context)
+        return
     if query.data == "w_link":
         brigade_id = get_user_brigade_id(update.effective_user.id, context)
         workers = await get_workers(brigade_id, active_only=True)
@@ -2894,6 +2898,130 @@ async def workers_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(
             "Кого удалить?\n(работник исчезнет из списка, история сохранится)",
             reply_markup=InlineKeyboardMarkup(buttons)
+        )
+        return
+
+
+async def worker_move_tgid_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_super(query.from_user.id):
+        await query.answer("Переносить Telegram ID может только главный администратор", show_alert=True)
+        return
+    await query.answer()
+    data = query.data
+
+    if data == "wmove_cancel":
+        context.user_data.pop("move_tgid_source_id", None)
+        context.user_data.pop("move_tgid_value", None)
+        await query.message.reply_text("Перенос отменён.", reply_markup=main_keyboard(query.from_user.id))
+        return
+
+    if data == "w_move":
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                "SELECT w.id,w.name,b.name,w.telegram_id FROM workers w JOIN brigades b ON b.id=w.brigade_id "
+                "WHERE w.is_active=1 AND w.telegram_id IS NOT NULL ORDER BY b.name,w.name,w.id"
+            ) as cur:
+                rows = await cur.fetchall()
+        if not rows:
+            await query.message.reply_text("Нет активных карточек с привязанным Telegram ID.")
+            return
+        buttons = [[InlineKeyboardButton(f"{name} · {brigade} · ID {wid} · TG {tgid}", callback_data=f"wmove_src_{wid}")]
+                   for wid,name,brigade,tgid in rows]
+        buttons.append([InlineKeyboardButton("❌ Отмена", callback_data="wmove_cancel")])
+        await query.message.reply_text("Выберите карточку, С КОТОРОЙ нужно перенести Telegram ID:", reply_markup=InlineKeyboardMarkup(buttons))
+        return
+
+    if data.startswith("wmove_src_"):
+        try:
+            source_id = int(data.rsplit("_",1)[1])
+        except ValueError:
+            await query.message.reply_text("Некорректный ID карточки.")
+            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                "SELECT w.name,b.name,w.telegram_id FROM workers w JOIN brigades b ON b.id=w.brigade_id "
+                "WHERE w.id=? AND w.is_active=1", (source_id,)
+            ) as cur:
+                source = await cur.fetchone()
+            if not source or source[2] is None:
+                await query.message.reply_text("У выбранной карточки больше нет Telegram ID. Начните заново.")
+                return
+            async with db.execute(
+                "SELECT w.id,w.name,b.name FROM workers w JOIN brigades b ON b.id=w.brigade_id "
+                "WHERE w.is_active=1 AND w.id<>? AND w.telegram_id IS NULL ORDER BY b.name,w.name,w.id",
+                (source_id,)
+            ) as cur:
+                targets = await cur.fetchall()
+        if not targets:
+            await query.message.reply_text("Нет активных карточек без Telegram ID.")
+            return
+        context.user_data["move_tgid_source_id"] = source_id
+        context.user_data["move_tgid_value"] = int(source[2])
+        buttons = [[InlineKeyboardButton(f"{name} · {brigade} · ID {wid}", callback_data=f"wmove_dst_{wid}")]
+                   for wid,name,brigade in targets]
+        buttons.append([InlineKeyboardButton("❌ Отмена", callback_data="wmove_cancel")])
+        await query.message.reply_text(
+            f"Источник: {source[0]} · {source[1]} · ID {source_id}.\nВыберите карточку, КУДА перенести Telegram ID:",
+            reply_markup=InlineKeyboardMarkup(buttons)
+        )
+        return
+
+    if data.startswith("wmove_dst_"):
+        try:
+            target_id = int(data.rsplit("_",1)[1])
+        except ValueError:
+            await query.message.reply_text("Некорректный ID карточки.")
+            return
+        source_id = context.user_data.get("move_tgid_source_id")
+        expected_tg = context.user_data.get("move_tgid_value")
+        if not source_id or not expected_tg:
+            await query.message.reply_text("Сессия переноса истекла. Начните заново.")
+            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute("SELECT name,brigade_id,telegram_id FROM workers WHERE id=? AND is_active=1", (source_id,)) as cur:
+                source = await cur.fetchone()
+            async with db.execute("SELECT name,brigade_id,telegram_id FROM workers WHERE id=? AND is_active=1", (target_id,)) as cur:
+                target = await cur.fetchone()
+            if not source or not target or source[2] is None or int(source[2]) != int(expected_tg):
+                await db.rollback()
+                await query.message.reply_text("Карточки изменились после выбора. Перенос не выполнен; начните заново.")
+                return
+            if target[2] is not None:
+                await db.rollback()
+                await query.message.reply_text("У целевой карточки уже есть Telegram ID. Перенос отменён.")
+                return
+            async with db.execute("SELECT COUNT(*) FROM workers WHERE telegram_id=? AND is_active=1", (source[2],)) as cur:
+                linked_count = (await cur.fetchone())[0]
+            if linked_count != 1:
+                await db.rollback()
+                await query.message.reply_text(
+                    f"Этот Telegram ID привязан к {linked_count} активным карточкам. "
+                    "Автоматический перенос остановлен без изменений, чтобы не затронуть другие привязки."
+                )
+                return
+            await db.execute("UPDATE workers SET telegram_id=NULL WHERE id=? AND telegram_id=?", (source_id, source[2]))
+            await db.execute("UPDATE workers SET telegram_id=? WHERE id=? AND telegram_id IS NULL", (source[2], target_id))
+            for bid,details in (
+                (source[1],f"Telegram ID {source[2]} перенесён с карточки {source[0]} (worker_id={source_id}) на worker_id={target_id}"),
+                (target[1],f"Telegram ID {source[2]} перенесён с worker_id={source_id} на карточку {target[0]} (worker_id={target_id})")
+            ):
+                await db.execute(
+                    "INSERT INTO audit_logs (brigade_id,object_id,user_id,user_name,action,details,created_at) VALUES (?,NULL,?,?,'Перенос Telegram ID',?,?)",
+                    (bid,query.from_user.id,query.from_user.full_name,details,korea_timestamp())
+                )
+            await db.commit()
+        context.user_data.pop("move_tgid_source_id",None)
+        context.user_data.pop("move_tgid_value",None)
+        try:
+            await context.bot.send_message(int(source[2]),"Ваша привязка в системе учёта перенесена. Напишите /start, чтобы обновить доступ.")
+        except Exception:
+            logger.exception("Не удалось уведомить пользователя о переносе Telegram ID")
+        await query.message.reply_text(
+            f"Готово. Telegram ID перенесён с {source[0]} (ID {source_id}) на {target[0]} (ID {target_id}). "
+            "Рабочие дни, авансы и расчёты не изменялись.",
+            reply_markup=main_keyboard(query.from_user.id)
         )
         return
 
@@ -4279,7 +4407,8 @@ def main():
     # Объект
     # Общий обработчик объектов (кроме создания и суммы — их ловят ConversationHandler)
     app.add_handler(CallbackQueryHandler(obj_callback, pattern=r"^obj_(info|close|close_yes|close_no|archive|archive_\d+|select_\d+)$"))
-    app.add_handler(CallbackQueryHandler(workers_callback, pattern="^w_(edit|delete|link)$"))
+    app.add_handler(CallbackQueryHandler(workers_callback, pattern="^w_(edit|delete|link|move)$"))
+    app.add_handler(CallbackQueryHandler(worker_move_tgid_callback, pattern=r"^wmove_(src_\\d+|dst_\\d+|cancel)$"))
     app.add_handler(CallbackQueryHandler(worker_delete_confirm, pattern="^wdel_"))
 
     # Корректировка дней
