@@ -2874,13 +2874,13 @@ async def workers_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "w_link":
         brigade_id = get_user_brigade_id(update.effective_user.id, context)
         workers = await get_workers(brigade_id, active_only=True)
-        buttons = [[InlineKeyboardButton(w["name"], callback_data=f"wlink_{w['id']}")] for w in workers]
+        buttons = [[InlineKeyboardButton(f"{w['name']} · ID {w['id']}", callback_data=f"wlink_{w['id']}")] for w in workers]
         await query.message.reply_text("Выберите работника для привязки Telegram:", reply_markup=InlineKeyboardMarkup(buttons))
         return
     if query.data == "w_edit":
         brigade_id = get_user_brigade_id(update.effective_user.id, context)
         workers = await get_workers(brigade_id, active_only=False)
-        buttons = [[InlineKeyboardButton(w["name"], callback_data=f"wedit_{w['id']}")] for w in workers]
+        buttons = [[InlineKeyboardButton(f"{w['name']} · ID {w['id']}", callback_data=f"wedit_{w['id']}")] for w in workers]
         buttons.append([InlineKeyboardButton("👥 Изменить всем работникам", callback_data="wedit_all")])
         await query.message.reply_text("Выберите работника или измените ставку и процент сразу всем:", reply_markup=InlineKeyboardMarkup(buttons))
         return
@@ -2889,7 +2889,7 @@ async def workers_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not workers:
             await query.message.reply_text("Нет активных работников.")
             return
-        buttons = [[InlineKeyboardButton(f"🗑 {w['name']}", callback_data=f"wdel_{w['id']}")] for w in workers]
+        buttons = [[InlineKeyboardButton(f"🗑 {w['name']} · ID {w['id']}", callback_data=f"wdel_{w['id']}")] for w in workers]
         buttons.append([InlineKeyboardButton("❌ Отмена", callback_data="wdel_cancel")])
         await query.message.reply_text(
             "Кого удалить?\n(работник исчезнет из списка, история сохранится)",
@@ -2908,32 +2908,65 @@ async def worker_delete_confirm(update: Update, context: ContextTypes.DEFAULT_TY
     if data == "wdel_cancel":
         await query.message.reply_text("Отменено.", reply_markup=main_keyboard(query.from_user.id))
         return
-    wid = int(data.split("_")[1])
+    try:
+        wid = int(data.split("_", 1)[1])
+    except (ValueError, IndexError):
+        await query.message.reply_text("Не удалось определить карточку работника.")
+        return
+
+    brigade_id = get_user_brigade_id(query.from_user.id, context)
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT name FROM workers WHERE id = ?", (wid,)) as cur:
+        async with db.execute(
+            "SELECT name, telegram_id, is_active FROM workers WHERE id=? AND brigade_id=?",
+            (wid, brigade_id)
+        ) as cur:
             row = await cur.fetchone()
         if not row:
-            await query.message.reply_text("Работник не найден.")
+            await query.message.reply_text("Карточка работника не найдена в текущей бригаде.")
             return
-        name = row[0]
-        # Деактивируем во всех бригадах; история дней и выплат не удаляется.
-        async with db.execute("SELECT telegram_id FROM workers WHERE id=?", (wid,)) as cur:
-            tg_row = await cur.fetchone()
-        telegram_id = tg_row[0] if tg_row else None
+        name, telegram_id, is_active = row
+        if not is_active:
+            await query.message.reply_text("Эта карточка уже отключена.")
+            return
+
+        # Отключаем только выбранную карточку. Рабочие дни, авансы и расчёты не удаляются.
+        cur = await db.execute(
+            "UPDATE workers SET is_active=0 WHERE id=? AND brigade_id=? AND is_active=1",
+            (wid, brigade_id)
+        )
+        if cur.rowcount != 1:
+            await query.message.reply_text("Не удалось отключить выбранную карточку. Обновите список и попробуйте снова.")
+            return
+
+        # Уведомляем человека только если у него больше не осталось активных карточек.
+        has_other_active_card = False
         if telegram_id:
-            try:
-                await context.bot.send_message(int(telegram_id), "Ваш доступ к личному кабинету учёта отключён. Если это ошибка, обратитесь к главному администратору.")
-            except Exception:
-                logger.exception("Не удалось уведомить работника об отключении")
-            await db.execute("UPDATE workers SET is_active=0 WHERE telegram_id=?", (telegram_id,))
-        else:
-            await db.execute("UPDATE workers SET is_active=0 WHERE name=?", (name,))
-        await db.execute("INSERT INTO audit_logs (brigade_id, object_id, user_id, user_name, action, details, created_at) VALUES (?, NULL, ?, ?, 'Удаление работника', ?, ?)",
-                         (get_user_brigade_id(query.from_user.id, context), query.from_user.id, query.from_user.full_name, f"Работник {name}, ID {wid}; доступ отключён во всех бригадах, история сохранена", korea_timestamp()))
+            async with db.execute(
+                "SELECT 1 FROM workers WHERE telegram_id=? AND is_active=1 LIMIT 1",
+                (telegram_id,)
+            ) as cur:
+                has_other_active_card = await cur.fetchone() is not None
+        await db.execute(
+            "INSERT INTO audit_logs (brigade_id, object_id, user_id, user_name, action, details, created_at) "
+            "VALUES (?, NULL, ?, ?, 'Удаление работника', ?, ?)",
+            (brigade_id, query.from_user.id, query.from_user.full_name,
+             f"Деактивирована только карточка работника {name}, worker_id={wid}, brigade_id={brigade_id}; финансовая история сохранена",
+             korea_timestamp())
+        )
         await db.commit()
+
+    if telegram_id and not has_other_active_card:
+        try:
+            await context.bot.send_message(
+                int(telegram_id),
+                "Ваш доступ к личному кабинету учёта отключён. Если это ошибка, обратитесь к главному администратору."
+            )
+        except Exception:
+            logger.exception("Не удалось уведомить работника об отключении")
+
     await query.message.reply_text(
-        f"✅ Работник <b>{name}</b> удалён из списка.\n"
-        "(История его дней и авансов сохранена)",
+        f"✅ Карточка работника <b>{name}</b> (ID {wid}) отключена только в текущей бригаде.\n"
+        "История рабочих дней, авансов и расчётов сохранена.",
         parse_mode="HTML",
         reply_markup=main_keyboard(query.from_user.id)
     )
@@ -3126,8 +3159,8 @@ async def worker_edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("Работник не найден в текущей бригаде.")
                 return ConversationHandler.END
             cur = await db.execute(
-                "UPDATE workers SET daily_rate = ?, percent = ? WHERE name = ?",
-                (rate, percent, worker_name_row[0])
+                "UPDATE workers SET daily_rate = ?, percent = ? WHERE id = ? AND brigade_id = ?",
+                (rate, percent, wid, brigade_id)
             )
         if cur.rowcount == 0:
             await update.message.reply_text("Не удалось изменить: работники не найдены в текущей бригаде.")
@@ -3173,7 +3206,7 @@ async def worker_edit_tgid(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await update.message.reply_text("Введите числовой Telegram ID или «Пропустить»."); return EDIT_W_TGID
         async with aiosqlite.connect(DB_PATH) as db:
-            async with db.execute("SELECT name FROM workers WHERE id=?", (context.user_data.get("edited_worker_id"),)) as cur:
+            async with db.execute("SELECT name FROM workers WHERE id=? AND brigade_id=?", (context.user_data.get("edited_worker_id"), get_user_brigade_id(update.effective_user.id, context))) as cur:
                 row=await cur.fetchone()
             if not row:
                 await update.message.reply_text("Работник не найден."); return ConversationHandler.END
@@ -3182,8 +3215,8 @@ async def worker_edit_tgid(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if other_names:
                 await update.message.reply_text(f"Этот Telegram ID уже привязан к другому работнику: {', '.join(other_names)}.")
                 return EDIT_W_TGID
-            await db.execute("UPDATE workers SET telegram_id=? WHERE name=?", (tg,row[0]))
-            await db.execute("INSERT INTO audit_logs (brigade_id,object_id,user_id,user_name,action,details,created_at) VALUES (?,NULL,?,?,'Привязка Telegram',?,?)", (get_user_brigade_id(update.effective_user.id, context), update.effective_user.id, update.effective_user.full_name, f"Работнику {row[0]} привязан Telegram ID {tg}", korea_timestamp()))
+            await db.execute("UPDATE workers SET telegram_id=? WHERE id=? AND brigade_id=?", (tg, context.user_data.get("edited_worker_id"), get_user_brigade_id(update.effective_user.id, context)))
+            await db.execute("INSERT INTO audit_logs (brigade_id,object_id,user_id,user_name,action,details,created_at) VALUES (?,NULL,?,?,'Привязка Telegram',?,?)", (get_user_brigade_id(update.effective_user.id, context), update.effective_user.id, update.effective_user.full_name, f"Работнику {row[0]} (worker_id={context.user_data.get('edited_worker_id')}) привязан Telegram ID {tg}", korea_timestamp()))
             await db.commit()
         try:
             await context.bot.send_message(tg, "Вас привязали к системе учёта. Напишите /start, чтобы открыть личную статистику и получать уведомления.")
