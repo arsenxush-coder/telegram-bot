@@ -2907,8 +2907,10 @@ async def worker_move_tgid_callback(update: Update, context: ContextTypes.DEFAUL
     if not is_super(query.from_user.id):
         await query.answer("Переносить Telegram ID может только главный администратор", show_alert=True)
         return
-    await query.answer()
     data = query.data
+    # Callback w_move уже подтверждён в workers_callback; остальные — здесь.
+    if data != "w_move":
+        await query.answer()
 
     if data == "wmove_cancel":
         context.user_data.pop("move_tgid_source_id", None)
