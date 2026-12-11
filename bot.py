@@ -1179,6 +1179,7 @@ def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
     if is_super(user_id):
         buttons.append([KeyboardButton("🏢 Управление бригадами"), KeyboardButton("📢 Сообщение всем")])
     if is_super(user_id):
+        buttons.append([KeyboardButton("🔒 Закрыть «Мега Поханг» во всех бригадах")])
         buttons.append([KeyboardButton("⚙️ Настройки")])
     if is_super(user_id):
         buttons.append([KeyboardButton("👥 Пользователи")])
@@ -1273,6 +1274,127 @@ async def switch_brigade_callback(update: Update, context: ContextTypes.DEFAULT_
     await q.answer();context.user_data["active_brigade_id"]=bid;ACTIVE_BRIGADE_BY_USER[uid]=bid
     context.user_data.pop("selected_object_id",None);name=await get_brigade_name(bid)
     await q.message.reply_text(f"✅ Переключено на бригаду: <b>{name}</b>",parse_mode="HTML",reply_markup=main_keyboard(uid))
+
+
+# ================== МАССОВОЕ ЗАКРЫТИЕ МЕГА ПОХАНГ ==================
+MEGA_POHANG_NAME = "Мега Поханг"
+
+
+async def mega_pohang_close_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_super(uid):
+        await update.message.reply_text("Эта операция доступна только главному администратору.")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """SELECT o.id,o.name,o.brigade_id,b.name AS brigade_name
+               FROM objects o JOIN brigades b ON b.id=o.brigade_id
+               WHERE o.status='open' AND LOWER(TRIM(o.name))=LOWER(?)
+               ORDER BY b.name,o.id""",
+            (MEGA_POHANG_NAME,)
+        ) as cur:
+            objects = [dict(r) for r in await cur.fetchall()]
+    if not objects:
+        await update.message.reply_text("Открытых объектов «Мега Поханг» не найдено. Возможно, они уже закрыты.")
+        return
+    lines = []
+    unpaid_total = 0
+    for obj in objects:
+        unpaid = []
+        async with aiosqlite.connect(DB_PATH) as db:
+            workers = await get_workers(int(obj["brigade_id"]), active_only=False)
+            for worker in workers:
+                info = await calculate_worker_object_balance(db, int(worker["id"]), int(obj["id"]))
+                if info and int(info["balance"]) > 0:
+                    unpaid.append((str(worker["name"]), int(info["balance"])))
+        unpaid_total += sum(amount for _, amount in unpaid)
+        line = f"• {escape(obj['brigade_name'])} — объект ID {obj['id']}"
+        if unpaid:
+            line += "\n  ⚠️ Остаток по работникам: " + "; ".join(
+                f"{escape(name)} {amount:,} ₩" for name, amount in unpaid
+            )
+        else:
+            line += "\n  Расчёты работников: остаток не обнаружен"
+        lines.append(line)
+    context.user_data["mega_pohang_close_pending"] = [int(o["id"]) for o in objects]
+    warning = (
+        f"\n\n⚠️ В сумме по расчётам обнаружен положительный остаток: {unpaid_total:,} ₩."
+        if unpaid_total else
+        "\n\nПоложительных остатков по расчётам работников не обнаружено."
+    )
+    await update.message.reply_text(
+        "Найдены открытые записи объекта «Мега Поханг» во всех бригадах:\n\n"
+        + "\n".join(lines) + warning
+        + "\n\nЗакрыть все перечисленные записи? История, рабочие дни, авансы и расчёты сохранятся.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔒 Подтвердить закрытие всех", callback_data="megapohang_close_confirm")],
+            [InlineKeyboardButton("❌ Отмена", callback_data="megapohang_close_cancel")]
+        ])
+    )
+
+
+async def mega_pohang_close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_super(q.from_user.id):
+        await q.answer("Только главный администратор может закрывать объекты.", show_alert=True)
+        return
+    if q.data == "megapohang_close_cancel":
+        context.user_data.pop("mega_pohang_close_pending", None)
+        await q.answer("Отменено.")
+        await q.edit_message_text("Массовое закрытие отменено.")
+        return
+    await q.answer()
+    pending = set(int(x) for x in context.user_data.get("mega_pohang_close_pending", []))
+    if not pending:
+        await q.edit_message_text("Список объектов устарел. Запустите операцию заново.")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        marks = ",".join("?" for _ in pending)
+        async with db.execute(
+            f"""SELECT o.id,o.name,o.brigade_id,b.name AS brigade_name
+                FROM objects o JOIN brigades b ON b.id=o.brigade_id
+                WHERE o.id IN ({marks}) AND o.status='open'
+                  AND LOWER(TRIM(o.name))=LOWER(?)
+                ORDER BY b.name,o.id""",
+            (*sorted(pending), MEGA_POHANG_NAME)
+        ) as cur:
+            objects = [dict(r) for r in await cur.fetchall()]
+    if not objects:
+        context.user_data.pop("mega_pohang_close_pending", None)
+        await q.edit_message_text("Все выбранные объекты уже закрыты или изменились. Ничего не менял.")
+        return
+    if {int(o["id"]) for o in objects} != pending:
+        context.user_data.pop("mega_pohang_close_pending", None)
+        await q.edit_message_text("Список активных объектов изменился после подтверждения. Ничего не закрыто. Запустите операцию заново.")
+        return
+    closed_at = korea_timestamp()
+    closed_names = []
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        for obj in objects:
+            report = await generate_report(int(obj["id"]), int(obj["brigade_id"]))
+            await db.execute(
+                "INSERT OR REPLACE INTO object_closure_reports(object_id,report_text,closed_at,closed_by) VALUES(?,?,?,?)",
+                (int(obj["id"]), report, closed_at, int(q.from_user.id))
+            )
+            await db.execute(
+                "UPDATE objects SET status='closed',closed_at=? WHERE id=? AND status='open'",
+                (closed_at, int(obj["id"]))
+            )
+            await audit_log(
+                db, update, context, int(obj["id"]), "Массовое закрытие объекта",
+                f"Объект {obj['name']} закрыт главным администратором во всех бригадах; бригада {obj['brigade_name']}"
+            )
+            closed_names.append(f"• {obj['brigade_name']} — ID {obj['id']}")
+        await db.commit()
+    context.user_data.pop("mega_pohang_close_pending", None)
+    await q.edit_message_text(
+        f"🔒 Закрыты все открытые записи «Мега Поханг»: {len(closed_names)}\n"
+        + "\n".join(closed_names)
+        + "\n\nРабочие дни, авансы, полные расчёты и финансовая история не удалялись и не изменялись."
+    )
 
 
 # ================== ОБЪЕКТ ==================
@@ -4375,6 +4497,8 @@ def main():
     app.add_handler(CallbackQueryHandler(users_callback, pattern=r"^usr_(list|roles_list|off_\d+|on_\d+|name_\d+|change_role_\d+|role_set_(manager|worker)_\d+|role_cancel|role_(manager|user))$"))
     app.add_handler(MessageHandler(filters.Regex("^👷 Работники$"), workers_menu))
     app.add_handler(MessageHandler(filters.Regex("^🏗️ Объект$"), object_menu))
+    app.add_handler(MessageHandler(filters.Regex("^🔒 Закрыть «Мега Поханг» во всех бригадах$"), mega_pohang_close_start))
+    app.add_handler(CallbackQueryHandler(mega_pohang_close_callback, pattern=r"^megapohang_close_(confirm|cancel)$"))
     app.add_handler(MessageHandler(filters.Regex("^⚙️ Настройки$"), settings_menu))
     app.add_handler(MessageHandler(filters.Regex("^🔄 Сменить бригаду$|^🏢 Бригада:"), switch_brigade_menu))
     app.add_handler(CallbackQueryHandler(switch_brigade_callback, pattern="^swbrig_"))
