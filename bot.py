@@ -4155,8 +4155,15 @@ async def generate_report(object_id: int, brigade_id: int) -> str:
         if not obj_row:
             return "Объект не найден."
         obj = dict(obj_row)
-        workers = await get_workers(brigade_id, active_only=False)
-        worker_map = {int(w["id"]): w for w in workers}
+        # Берём карточки по фактическим записям этого объекта, а не только по выбранной бригаде.
+        # Один человек может иметь карточки в нескольких бригадах; Telegram ID объединяет их в отчёте.
+        async with db.execute(
+            "SELECT DISTINCT w.* FROM workers w WHERE w.id IN ("
+            "SELECT worker_id FROM work_logs WHERE object_id=? "
+            "UNION SELECT worker_id FROM advances WHERE object_id=?) ORDER BY w.id",
+            (object_id, object_id)
+        ) as cur:
+            workers = [dict(r) for r in await cur.fetchall()]
         async with db.execute(
             "SELECT wl.worker_id,SUM(wl.days) AS total_days,SUM(wl.overtime_hours) AS total_ot,"
             "SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate)) AS base_wage "
@@ -4169,8 +4176,6 @@ async def generate_report(object_id: int, brigade_id: int) -> str:
         total_wages = 0
         for log in logs:
             wid = int(log["worker_id"])
-            if wid not in worker_map:
-                continue
             days = float(log["total_days"] or 0)
             overtime = float(log["total_ot"] or 0)
             wage = int(float(log.get("base_wage") or 0) + overtime * ot_rate)
