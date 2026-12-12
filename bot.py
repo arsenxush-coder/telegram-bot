@@ -94,6 +94,8 @@ ADD_W_TGID, BRIGADE_NAME, BROADCAST_TEXT, OP_EDIT_AMOUNT, EDIT_W_TGID, BRIGADE_T
  UACCESS_NEW_PERCENT, UACCESS_MANAGER_NAME) = range(30, 36)
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -4164,6 +4166,21 @@ async def generate_report(object_id: int, brigade_id: int) -> str:
             (object_id, object_id)
         ) as cur:
             workers = [dict(r) for r in await cur.fetchall()]
+        logger.warning(
+            "REPORT_DIAG object=%s brigade=%s workers=%s",
+            object_id, brigade_id,
+            [
+                {
+                    "id": int(w["id"]),
+                    "name": str(w["name"]),
+                    "brigade_id": int(w["brigade_id"]),
+                    "telegram_id_present": bool(w.get("telegram_id")),
+                    "telegram_id_tail": str(w.get("telegram_id"))[-3:] if w.get("telegram_id") else None,
+                    "active": bool(w.get("is_active")),
+                }
+                for w in workers
+            ],
+        )
         async with db.execute(
             "SELECT wl.worker_id,SUM(wl.days) AS total_days,SUM(wl.overtime_hours) AS total_ot,"
             "SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate)) AS base_wage "
