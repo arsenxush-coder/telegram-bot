@@ -4147,69 +4147,69 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def generate_report(object_id: int, brigade_id: int) -> str:
+    """Отчёт объединяет карточки одного человека по общему Telegram ID."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM objects WHERE id = ?", (object_id,)) as cur:
-            obj = dict(await cur.fetchone())
+        async with db.execute("SELECT * FROM objects WHERE id=? AND brigade_id=?", (object_id, brigade_id)) as cur:
+            obj_row = await cur.fetchone()
+        if not obj_row:
+            return "Объект не найден."
+        obj = dict(obj_row)
         workers = await get_workers(brigade_id, active_only=False)
-        worker_map = {w["id"]: w for w in workers}
-
+        worker_map = {int(w["id"]): w for w in workers}
         async with db.execute(
-            "SELECT wl.worker_id, SUM(wl.days) as total_days, SUM(wl.overtime_hours) as total_ot, "
-            "SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate)) as base_wage "
-            "FROM work_logs wl JOIN workers w ON w.id=wl.worker_id WHERE wl.object_id = ? GROUP BY wl.worker_id",
+            "SELECT wl.worker_id,SUM(wl.days) AS total_days,SUM(wl.overtime_hours) AS total_ot,"
+            "SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate)) AS base_wage "
+            "FROM work_logs wl JOIN workers w ON w.id=wl.worker_id WHERE wl.object_id=? GROUP BY wl.worker_id",
             (object_id,)
         ) as cur:
             logs = [dict(r) for r in await cur.fetchall()]
-
         ot_rate = int(float(await get_setting("ot_rate", str(DEFAULT_OT_RATE))))
-        wages = {}
-        days_info = {}
+        card_totals = {}
         total_wages = 0
         for log in logs:
-            wid = log["worker_id"]
-            w = worker_map.get(wid)
-            if not w:
+            wid = int(log["worker_id"])
+            if wid not in worker_map:
                 continue
-            days = log["total_days"] or 0
-            ot = log["total_ot"] or 0
-            base = int(log.get("base_wage") or 0)
-            ot_pay = ot * ot_rate
-            amount = int(base + ot_pay)
-            wages[wid] = amount
-            days_info[wid] = (days, ot)
-            total_wages += amount
-
-        async with db.execute("SELECT category, SUM(amount) as s FROM expenses WHERE object_id = ? GROUP BY category", (object_id,)) as cur:
-            exp_by_cat = {r["category"]: r["s"] for r in await cur.fetchall()}
+            days = float(log["total_days"] or 0)
+            overtime = float(log["total_ot"] or 0)
+            wage = int(float(log.get("base_wage") or 0) + overtime * ot_rate)
+            card_totals[wid] = {"days": days, "overtime": overtime, "wage": wage}
+            total_wages += wage
+        async with db.execute("SELECT category,SUM(amount) AS s FROM expenses WHERE object_id=? GROUP BY category", (object_id,)) as cur:
+            exp_by_cat = {r["category"]: int(r["s"] or 0) for r in await cur.fetchall()}
         total_expenses = sum(exp_by_cat.values())
+        async with db.execute("SELECT worker_id,SUM(amount) AS s FROM advances WHERE object_id=? GROUP BY worker_id", (object_id,)) as cur:
+            advances_by_card = {int(r["worker_id"]): int(r["s"] or 0) for r in await cur.fetchall()}
+        async with db.execute("SELECT COALESCE(SUM(amount),0) FROM receipts WHERE object_id=?", (object_id,)) as cur:
+            total_received = int((await cur.fetchone())[0] or 0)
+        is_daily = (obj.get("work_type") or "profit") == "daily"
+        revenue = int(obj["total_sum"] or 0)
+        profit = 0 if is_daily else revenue - total_wages - total_expenses
 
-        async with db.execute("SELECT worker_id, SUM(amount) as s FROM advances WHERE object_id = ? GROUP BY worker_id", (object_id,)) as cur:
-            advances = {r["worker_id"]: r["s"] for r in await cur.fetchall()}
+        # Telegram ID — ключ человека. Если ID отсутствует, карточки не объединяем по имени.
+        people = {}
+        for worker in workers:
+            wid = int(worker["id"])
+            telegram_id = worker.get("telegram_id")
+            key = ("tg", int(telegram_id)) if telegram_id else ("card", wid)
+            person = people.setdefault(key, {
+                "name": worker["name"], "percent": float(worker.get("percent") or 0),
+                "days": 0.0, "overtime": 0.0, "wage": 0, "advances": 0, "has_active": False
+            })
+            if worker.get("is_active") and not person["has_active"]:
+                person["name"] = worker["name"]
+                person["percent"] = float(worker.get("percent") or 0)
+                person["has_active"] = True
+            totals = card_totals.get(wid, {})
+            person["days"] += float(totals.get("days", 0))
+            person["overtime"] += float(totals.get("overtime", 0))
+            person["wage"] += int(totals.get("wage", 0))
+            person["advances"] += int(advances_by_card.get(wid, 0))
 
-        async with db.execute("SELECT COALESCE(SUM(amount),0) FROM receipts WHERE object_id = ?", (object_id,)) as cur:
-            total_received = (await cur.fetchone())[0] or 0
-
-        work_type = obj.get("work_type") or "profit"
-        is_daily = work_type == "daily"
-
-        revenue = obj["total_sum"] or 0
-        profit = 0 if is_daily else (revenue - total_wages - total_expenses)
-
-        profit_share = {}
-        for w in workers:
-            if is_daily:
-                profit_share[w["id"]] = 0
-            else:
-                profit_share[w["id"]] = int(profit * w["percent"] / 100) if w["percent"] and profit > 0 else 0
-
-        type_label = "📅 Работа за илтан" if is_daily else "💰 С прибылью"
-        lines = [
-            f"<b>📋 ОТЧЁТ: {escape(str(obj['name']))}</b>",
-            f"Тип: {type_label}",
-            f"Статус: {obj['status']}",
-            "",
-        ]
+        lines = [f"<b>📋 ОТЧЁТ: {escape(str(obj['name']))}</b>",
+                 f"Тип: {'📅 Работа за илтан' if is_daily else '💰 С прибылью'}",
+                 f"Статус: {obj['status']}", ""]
         if revenue:
             lines.append(f"💰 <b>Сумма объекта:</b> {revenue:,} ₩")
         if total_received or revenue:
@@ -4217,47 +4217,37 @@ async def generate_report(object_id: int, brigade_id: int) -> str:
             lines.append(f"💳 <b>Расходы по карте заказчика (зачтены в оплату):</b> {total_expenses:,} ₩")
             if revenue:
                 remaining = remaining_to_receive(revenue, total_received, total_expenses)
-                if remaining >= 0:
-                    lines.append(f"📉 <b>Осталось получить:</b> {remaining:,} ₩")
-                else:
-                    lines.append(f"⚠️ <b>Зачтено сверх суммы договора:</b> {abs(remaining):,} ₩")
+                label = "Осталось получить" if remaining >= 0 else "Зачтено сверх суммы договора"
+                lines.append(f"📉 <b>{label}:</b> {abs(remaining):,} ₩")
         lines.append(f"👷 <b>Зарплаты (всего):</b> {total_wages:,} ₩")
         lines.append(f"🧾 <b>Расходы (всего):</b> {total_expenses:,} ₩")
-        cat_names = {"food": "Питание", "transport": "Дорога", "housing": "Проживание", "technician": "Техника", "other": "Другое"}
-        for c in ("food", "transport", "housing", "technician", "other"):
-            lines.append(f"   • {cat_names[c]}: {exp_by_cat.get(c, 0):,} ₩")
+        cat_names = {"food":"Питание","transport":"Дорога","housing":"Проживание","technician":"Техника","other":"Другое"}
+        for category in ("food","transport","housing","technician","other"):
+            lines.append(f"   • {cat_names[category]}: {exp_by_cat.get(category, 0):,} ₩")
         if not is_daily:
             lines.append(f"📈 <b>Прибыль (остаток):</b> {profit:,} ₩")
-        lines += [
-            "",
-            "<b>Выплаты работникам:</b>",
-            "─" * 20,
-        ]
-
+        lines += ["", "<b>Выплаты работникам:</b>", "─" * 20]
         grand_total = 0
-        for w in sorted(workers, key=lambda x: -(x["percent"] or 0)):
-            wid = w["id"]
-            wage = wages.get(wid, 0)
-            share = profit_share.get(wid, 0)
-            adv = advances.get(wid, 0)
-            to_pay = wage + share - adv
-            if days_info.get(wid, (0, 0))[0] == 0 and share == 0 and adv == 0:
+        for person in sorted(people.values(), key=lambda p: -p["percent"]):
+            wage = int(person["wage"])
+            share = 0 if is_daily or person["percent"] <= 0 or profit <= 0 else int(profit * person["percent"] / 100)
+            advances = int(person["advances"])
+            to_pay = wage + share - advances
+            if not (person["days"] or person["overtime"] or share or advances):
                 continue
             grand_total += max(to_pay, 0)
-            days, ot = days_info.get(wid, (0, 0))
-            lines.append(f"<b>{escape(str(w['name']))}</b>")
-            if days:
-                lines.append(f"  Дней: {days:g}" + (f" + {ot:g} ч сверхурочно" if ot else ""))
+            lines.append(f"<b>{escape(str(person['name']))}</b>")
+            if person["days"] or person["overtime"]:
+                lines.append(f"  Дней: {person['days']:g}" + (f" + {person['overtime']:g} ч сверхурочно" if person["overtime"] else ""))
                 lines.append(f"  Зарплата: {wage:,} ₩")
             if share:
-                lines.append(f"  Доля прибыли ({w['percent']}%): {share:,} ₩")
-            if adv > 0:
-                lines.append(f"  Авансы: −{adv:,} ₩")
-            elif adv < 0:
-                lines.append(f"  Возврат аванса: +{abs(adv):,} ₩")
+                lines.append(f"  Доля прибыли ({person['percent']:g}%): {share:,} ₩")
+            if advances > 0:
+                lines.append(f"  Авансы: −{advances:,} ₩")
+            elif advances < 0:
+                lines.append(f"  Возврат аванса: +{abs(advances):,} ₩")
             lines.append(f"  <b>К выплате: {to_pay:,} ₩</b>")
             lines.append("")
-
         lines.append("─" * 20)
         lines.append(f"<b>Итого к выплате: {grand_total:,} ₩</b>")
         if not is_daily and profit < 0:
