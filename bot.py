@@ -4214,7 +4214,13 @@ async def generate_report(object_id: int, brigade_id: int) -> str:
         for worker in workers:
             wid = int(worker["id"])
             telegram_id = worker.get("telegram_id")
-            key = ("tg", int(telegram_id)) if telegram_id else ("card", wid)
+            if telegram_id:
+                key = ("tg", int(telegram_id))
+            else:
+                # Резервное объединение карточек без Telegram ID:
+                # только одинаковое имя (без учёта регистра) внутри одной бригады.
+                normalized_name = " ".join(str(worker.get("name") or "").casefold().split())
+                key = ("name", int(worker["brigade_id"]), normalized_name)
             person = people.setdefault(key, {
                 "name": worker["name"], "percent": float(worker.get("percent") or 0),
                 "days": 0.0, "overtime": 0.0, "wage": 0, "advances": 0, "has_active": False
