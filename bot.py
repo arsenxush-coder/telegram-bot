@@ -648,38 +648,51 @@ async def calculate_worker_object_balance(db, worker_id: int, object_id: int):
 
 
 async def worker_cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Текущая статистика без уже закрытых расчётов."""
+    """Личная статистика по всем активным карточкам, привязанным к одному Telegram ID."""
     uid=update.effective_user.id
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory=aiosqlite.Row
         async with db.execute("""SELECT w.id,w.name,w.brigade_id,b.name AS brigade_name FROM workers w
-            JOIN brigades b ON b.id=w.brigade_id WHERE w.telegram_id=? AND w.is_active=1 ORDER BY b.id""",(uid,)) as cur:
+            JOIN brigades b ON b.id=w.brigade_id WHERE w.telegram_id=? AND w.is_active=1 ORDER BY b.id,w.id""",(uid,)) as cur:
             workers=[dict(r) for r in await cur.fetchall()]
         if not workers:
             await update.message.reply_text("Карточка работника не привязана. Обратитесь к главному администратору.");return
+        by_brigade={}
+        for w in workers: by_brigade.setdefault(int(w["brigade_id"]),[]).append(w)
         lines=["<b>Моя текущая статистика</b>"]
-        days=hours=0.0; wage=share=earned=paid=balance=after=0; seen=set()
-        for w in workers:
-            async with db.execute("SELECT id,name FROM objects WHERE brigade_id=? ORDER BY id",(w["brigade_id"],)) as cur:
+        days=hours=0.0; wage=share=earned=paid=balance=after=0
+        for bid,cards in by_brigade.items():
+            marks=",".join("?" for _ in cards)
+            async with db.execute(f"SELECT id,name FROM objects WHERE brigade_id=? ORDER BY id",(bid,)) as cur:
                 objects=await cur.fetchall()
             for obj in objects:
                 oid=int(obj["id"])
-                if oid in seen: continue
-                seen.add(oid); info=await calculate_worker_object_balance(db,int(w["id"]),oid)
-                if not info or not (info["days"] or info["hours"] or info["earned"] or info["advances"]): continue
-                async with db.execute("SELECT settled_at FROM worker_settlements WHERE worker_id=? AND object_id=?",(w["id"],oid)) as cur:
-                    settled=await cur.fetchone()
-                if settled:
-                    if int(info["balance"])<=0: continue
-                    lines += ["",f"<b>🏗 {escape(info['object_name'])}</b>","<i>Новые начисления после предыдущего полного расчёта.</i>",
-                              f"<b>Новый остаток: {int(info['balance']):,} ₩</b>"]
-                    after+=int(info["balance"]);balance+=int(info["balance"]);continue
-                lines += ["",f"<b>🏗 {escape(info['object_name'])}</b>",f"Рабочие дни: {info['days']:g}",
-                    f"Сверхурочные: {info['hours']:g} ч",f"Зарплата: {info['wage']:,} ₩",
-                    f"Доля прибыли: {info['share']:,} ₩",f"Всего начислено: {info['earned']:,} ₩",
-                    f"Авансы и выплаты: {info['advances']:,} ₩",f"Остаток к выплате: <b>{info['balance']:,} ₩</b>"]
-                days+=info["days"];hours+=info["hours"];wage+=info["wage"];share+=info["share"]
-                earned+=info["earned"];paid+=info["advances"];balance+=info["balance"]
+                card_infos=[]
+                for w in cards:
+                    info=await calculate_worker_object_balance(db,int(w["id"]),oid)
+                    if info and (info["days"] or info["hours"] or info["earned"] or info["advances"]):
+                        async with db.execute("SELECT settled_at FROM worker_settlements WHERE worker_id=? AND object_id=?",(w["id"],oid)) as cur:
+                            settled=await cur.fetchone()
+                        card_infos.append((info,settled))
+                if not card_infos: continue
+                total_days=sum(x[0]["days"] for x in card_infos)
+                total_hours=sum(x[0]["hours"] for x in card_infos)
+                total_wage=sum(x[0]["wage"] for x in card_infos)
+                total_share=sum(x[0]["share"] for x in card_infos)
+                total_earned=sum(x[0]["earned"] for x in card_infos)
+                total_paid=sum(x[0]["advances"] for x in card_infos)
+                total_balance=sum(x[0]["balance"] for x in card_infos)
+                settled_cards=[x for x in card_infos if x[1]]
+                if settled_cards and len(settled_cards)==len(card_infos):
+                    if total_balance<=0: continue
+                    lines += ["",f"<b>🏗 {escape(card_infos[0][0]['object_name'])}</b>","<i>Новые начисления после предыдущего полного расчёта.</i>",f"<b>Новый остаток: {total_balance:,} ₩</b>"]
+                    after+=total_balance;balance+=total_balance;continue
+                lines += ["",f"<b>🏗 {escape(card_infos[0][0]['object_name'])}</b>",f"Рабочие дни: {total_days:g}",
+                    f"Сверхурочные: {total_hours:g} ч",f"Зарплата: {total_wage:,} ₩",
+                    f"Доля прибыли: {total_share:,} ₩",f"Всего начислено: {total_earned:,} ₩",
+                    f"Авансы и выплаты: {total_paid:,} ₩",f"Остаток к выплате: <b>{total_balance:,} ₩</b>"]
+                days+=total_days;hours+=total_hours;wage+=total_wage;share+=total_share
+                earned+=total_earned;paid+=total_paid;balance+=total_balance
         if len(lines)==1: lines.append("\nНет открытых начислений. Завершённые расчёты доступны в истории объектов.")
         lines += ["","<b>ИТОГО ПО НЕЗАКРЫТЫМ РАСЧЁТАМ</b>",f"Рабочие дни: {days:g}",f"Сверхурочные: {hours:g} ч",
             f"Зарплата: {wage:,} ₩",f"Доля прибыли: {share:,} ₩",f"Всего начислено: {earned:,} ₩",f"Авансы и выплаты: {paid:,} ₩"]
@@ -730,23 +743,36 @@ async def history_object_callback(update: Update, context: ContextTypes.DEFAULT_
             JOIN brigades b ON b.id=o.brigade_id WHERE o.id=? AND o.status='closed'""",(oid,)) as cur: obj=await cur.fetchone()
         if not obj: await q.answer("Объект не найден или не закрыт",show_alert=True);return
         if worker_mode:
-            async with db.execute("SELECT id FROM workers WHERE telegram_id=? AND brigade_id=? AND is_active=1",(uid,int(obj["brigade_id"]))) as cur:
-                worker=await cur.fetchone()
-            if not worker: await q.answer("Нет доступа",show_alert=True);return
-            wid=int(worker["id"])
-            async with db.execute("""SELECT 1 FROM work_logs WHERE object_id=? AND worker_id=?
-                UNION SELECT 1 FROM advances WHERE object_id=? AND worker_id=?
-                UNION SELECT 1 FROM worker_settlements WHERE object_id=? AND worker_id=? LIMIT 1""",(oid,wid,oid,wid,oid,wid)) as cur:
-                if not await cur.fetchone(): await q.answer("Нет личных данных",show_alert=True);return
-            info=await calculate_worker_object_balance(db,wid,oid)
-            async with db.execute("SELECT amount,settled_at FROM worker_settlements WHERE object_id=? AND worker_id=?",(oid,wid)) as cur:
-                settled=await cur.fetchone()
+            async with db.execute("SELECT id FROM workers WHERE telegram_id=? AND brigade_id=? AND is_active=1 ORDER BY id",(uid,int(obj["brigade_id"]))) as cur:
+                worker_rows=await cur.fetchall()
+            if not worker_rows: await q.answer("Нет доступа",show_alert=True);return
+            infos=[];settlements=[]
+            for wr in worker_rows:
+                wid=int(wr["id"])
+                async with db.execute("""SELECT 1 FROM work_logs WHERE object_id=? AND worker_id=?
+                    UNION SELECT 1 FROM advances WHERE object_id=? AND worker_id=?
+                    UNION SELECT 1 FROM worker_settlements WHERE object_id=? AND worker_id=? LIMIT 1""",(oid,wid,oid,wid,oid,wid)) as cur:
+                    has_data=await cur.fetchone()
+                if not has_data: continue
+                info=await calculate_worker_object_balance(db,wid,oid)
+                if info: infos.append(info)
+                async with db.execute("SELECT amount,settled_at FROM worker_settlements WHERE object_id=? AND worker_id=?",(oid,wid)) as cur:
+                    settlement=await cur.fetchone()
+                if settlement: settlements.append(settlement)
+            if not infos: await q.answer("Нет личных данных",show_alert=True);return
+            total_days=sum(x["days"] for x in infos);total_hours=sum(x["hours"] for x in infos)
+            total_wage=sum(x["wage"] for x in infos);total_share=sum(x["share"] for x in infos)
+            total_earned=sum(x["earned"] for x in infos);total_paid=sum(x["advances"] for x in infos)
+            total_balance=sum(x["balance"] for x in infos)
             await q.answer()
             report=(f"<b>📚 {escape(obj['name'])}</b>\nБригада: {escape(obj['brigade_name'])}\nЗакрыт: {escape(str(obj['closed_at'] or 'не указано'))}\n\n"
-                f"Рабочие дни: {info['days']:g}\nСверхурочные: {info['hours']:g} ч\nЗарплата: {info['wage']:,} ₩\n"
-                f"Доля прибыли: {info['share']:,} ₩\nВсего начислено: {info['earned']:,} ₩\nАвансы и выплаты: {info['advances']:,} ₩\n"
-                f"Остаток: <b>{info['balance']:,} ₩</b>")
-            report+=f"\n\nПолный расчёт отмечен: {escape(str(settled['settled_at']))}; сумма {int(settled['amount']):,} ₩" if settled else "\n\nПолный расчёт в системе не отмечен."
+                f"Рабочие дни: {total_days:g}\nСверхурочные: {total_hours:g} ч\nЗарплата: {total_wage:,} ₩\n"
+                f"Доля прибыли: {total_share:,} ₩\nВсего начислено: {total_earned:,} ₩\nАвансы и выплаты: {total_paid:,} ₩\n"
+                f"Остаток: <b>{total_balance:,} ₩</b>")
+            if settlements:
+                report+=f"\n\nПолный расчёт отмечен для {len(settlements)} карточек."
+            else:
+                report+="\n\nПолный расчёт в системе не отмечен."
             await q.message.reply_text(report,parse_mode="HTML");return
         if not is_super(uid) and int(obj["brigade_id"]) not in _active_user_brigades(uid):
             await q.answer("Нет доступа к этой бригаде",show_alert=True);return
@@ -3340,10 +3366,12 @@ async def worker_edit_tgid(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 row=await cur.fetchone()
             if not row:
                 await update.message.reply_text("Работник не найден."); return ConversationHandler.END
-            async with db.execute("SELECT DISTINCT name FROM workers WHERE telegram_id=? AND name<>?", (tg,row[0])) as cur:
-                other_names=[r[0] for r in await cur.fetchall()]
+            async with db.execute("SELECT DISTINCT name FROM workers WHERE telegram_id=?", (tg,)) as cur:
+                linked_names=[r[0] for r in await cur.fetchall()]
+            normalize=lambda value: " ".join(str(value or "").casefold().split())
+            other_names=[name for name in linked_names if normalize(name)!=normalize(row[0])]
             if other_names:
-                await update.message.reply_text(f"Этот Telegram ID уже привязан к другому работнику: {', '.join(other_names)}.")
+                await update.message.reply_text(f"Этот Telegram ID уже привязан к другим карточкам: {', '.join(other_names)}. Чтобы не объединить разных людей, привязка отменена.")
                 return EDIT_W_TGID
             await db.execute("UPDATE workers SET telegram_id=? WHERE id=? AND brigade_id=?", (tg, context.user_data.get("edited_worker_id"), get_user_brigade_id(update.effective_user.id, context)))
             await db.execute("INSERT INTO audit_logs (brigade_id,object_id,user_id,user_name,action,details,created_at) VALUES (?,NULL,?,?,'Привязка Telegram',?,?)", (get_user_brigade_id(update.effective_user.id, context), update.effective_user.id, update.effective_user.full_name, f"Работнику {row[0]} (worker_id={context.user_data.get('edited_worker_id')}) привязан Telegram ID {tg}", korea_timestamp()))
