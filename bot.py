@@ -100,6 +100,33 @@ logger = logging.getLogger(__name__)
 
 
 # ================== БАЗА ДАННЫХ ==================
+def _worker_name_key(name: str) -> str:
+    """Нормализация имени для сопоставления карточек одного работника между бригадами."""
+    return " ".join(str(name or "").split()).casefold()
+
+
+async def sync_worker_telegram_links(db):
+    """
+    Довязывает Telegram ID к активным карточкам с тем же нормализованным именем.
+    История начислений не меняется. Если одно имя уже связано с разными Telegram ID,
+    автоматическая привязка для этого имени пропускается.
+    """
+    async with db.execute("SELECT id,name,telegram_id FROM workers WHERE is_active=1 ORDER BY id") as cur:
+        rows = await cur.fetchall()
+    ids_by_name = {}
+    for worker_id, name, telegram_id in rows:
+        if telegram_id is not None:
+            ids_by_name.setdefault(_worker_name_key(name), set()).add(int(telegram_id))
+    for worker_id, name, telegram_id in rows:
+        if telegram_id is not None:
+            continue
+        linked_ids = ids_by_name.get(_worker_name_key(name), set())
+        if len(linked_ids) == 1:
+            target_id = next(iter(linked_ids))
+            await db.execute("UPDATE workers SET telegram_id=? WHERE id=? AND telegram_id IS NULL",
+                             (target_id, int(worker_id)))
+
+
 async def init_db():
     # создаём папку для базы (нужно для Volume /data)
     db_dir = os.path.dirname(DB_PATH)
@@ -399,6 +426,11 @@ async def init_db():
         async with db.execute("SELECT id,name FROM brigades") as cur:
             for row in await cur.fetchall():
                 BRIGADE_NAME_CACHE[int(row[0])] = str(row[1])
+
+        # Восстанавливаем привязку к существующим карточкам того же работника
+        # (в том числе если имя отличается только регистром/пробелами).
+        # Финансовые таблицы и ID карточек не изменяются.
+        await sync_worker_telegram_links(db)
         await db.commit()
         USER_ACCESS_CACHE.clear()
         async with db.execute("SELECT user_id, brigade_id, role, is_active FROM user_access") as cur:
