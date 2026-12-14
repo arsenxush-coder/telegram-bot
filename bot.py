@@ -1364,6 +1364,9 @@ async def object_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id, context):
         # Сумму договора можно задавать для любого типа объекта, включая «илтан».
         buttons.append([InlineKeyboardButton("💰 Указать/изменить сумму", callback_data="obj_set_sum")])
+        # Для объекта на дневной оплате разрешаем переключить расчёт на прибыль с долями.
+        if (selected.get("work_type") or "profit") == "daily":
+            buttons.append([InlineKeyboardButton("📊 Перевести на оплату с процентами", callback_data="obj_type_profit")])
         # Проценты и дневные ставки работников доступны из меню объекта напрямую.
         buttons.append([InlineKeyboardButton("👷 Изменить ставки и проценты", callback_data="w_edit")])
     buttons.append([InlineKeyboardButton("📋 Инфо об объекте", callback_data="obj_info")])
@@ -1387,7 +1390,7 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "obj_new":
         await query.answer("Новые объекты создаются через создание новой бригады", show_alert=True)
         return
-    if data in ("obj_close", "obj_close_yes", "obj_close_no", "obj_set_sum") and not is_admin(query.from_user.id, context):
+    if data in ("obj_close", "obj_close_yes", "obj_close_no", "obj_set_sum", "obj_type_profit") and not is_admin(query.from_user.id, context):
         await query.answer("Только бригадир может управлять объектами", show_alert=True)
         return
     await query.answer()
@@ -1440,6 +1443,28 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data["selected_object_id"] = selected_id
         await query.message.reply_text(f"✅ Текущий объект: <b>{escape(row[0])}</b>", parse_mode="HTML")
+        return
+
+    if data == "obj_type_profit":
+        bid = get_user_brigade_id(query.from_user.id, context)
+        obj = await get_active_object(bid, context)
+        if not obj:
+            await query.message.reply_text("Нет активного объекта.")
+            return
+        if (obj.get("work_type") or "profit") != "daily":
+            await query.message.reply_text("Этот объект уже рассчитывается с прибылью.")
+            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE objects SET work_type='profit' WHERE id=? AND brigade_id=? AND status='open'",
+                             (int(obj["id"]), bid))
+            await audit_log(db, update, context, int(obj["id"]), "Изменение типа оплаты объекта",
+                            "Тип изменён с дневной оплаты (илтан) на расчёт с прибылью и процентами. Изменение применяется ко всей истории объекта.")
+            await db.commit()
+        await query.message.reply_text(
+            f"✅ Объект «{escape(str(obj['name']))}» переведён на расчёт с прибылью.\n"
+            "Проценты работников будут учитываться по всей истории объекта, как на остальных объектах с процентами. "
+            "Рабочие дни, авансы и выплаты сохранены."
+        )
         return
 
     if data == "obj_info":
@@ -4499,7 +4524,7 @@ def main():
 
     # Объект
     # Общий обработчик объектов (кроме создания и суммы — их ловят ConversationHandler)
-    app.add_handler(CallbackQueryHandler(obj_callback, pattern=r"^obj_(info|close|close_yes|close_no|archive|archive_\d+|select_\d+)$"))
+    app.add_handler(CallbackQueryHandler(obj_callback, pattern=r"^obj_(info|close|close_yes|close_no|type_profit|archive|archive_\d+|select_\d+)$"))
     app.add_handler(CallbackQueryHandler(workers_callback, pattern="^w_(edit|delete|link|move)$"))
     app.add_handler(CallbackQueryHandler(worker_move_tgid_callback, pattern=r"^wmove_(src_\d+|dst_\d+|cancel)$"))
     app.add_handler(CallbackQueryHandler(worker_delete_confirm, pattern="^wdel_"))
