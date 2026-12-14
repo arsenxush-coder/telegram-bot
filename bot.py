@@ -4148,17 +4148,28 @@ async def generate_report(object_id: int, brigade_id: int) -> str:
         revenue = int(obj["total_sum"] or 0)
         profit = 0 if is_daily else revenue - total_wages - total_expenses
 
-        # Telegram ID — ключ человека. Если ID отсутствует, карточки не объединяем по имени.
+        # Сначала определяем безопасные группы по нормализованному имени.
+        # Если у такого имени в отчёте ровно один Telegram ID, карточки с этим ID
+        # и карточки без ID относятся к одному человеку. Если ID несколько —
+        # не объединяем их между собой, чтобы не смешать разных одноимённых работников.
+        tg_ids_by_name = {}
+        for worker in workers:
+            normalized_name = " ".join(str(worker.get("name") or "").casefold().split())
+            if worker.get("telegram_id"):
+                tg_ids_by_name.setdefault(normalized_name, set()).add(int(worker["telegram_id"]))
+
         people = {}
         for worker in workers:
             wid = int(worker["id"])
             telegram_id = worker.get("telegram_id")
+            normalized_name = " ".join(str(worker.get("name") or "").casefold().split())
+            known_ids = tg_ids_by_name.get(normalized_name, set())
             if telegram_id:
                 key = ("tg", int(telegram_id))
+            elif len(known_ids) == 1:
+                key = ("tg", next(iter(known_ids)))
             else:
-                # Резервное объединение карточек без Telegram ID:
-                # только одинаковое имя (без учёта регистра) внутри одной бригады.
-                normalized_name = " ".join(str(worker.get("name") or "").casefold().split())
+                # Нет однозначной Telegram-привязки: объединяем только внутри бригады.
                 key = ("name", int(worker["brigade_id"]), normalized_name)
             person = people.setdefault(key, {
                 "name": worker["name"], "percent": float(worker.get("percent") or 0),
