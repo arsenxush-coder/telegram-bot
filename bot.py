@@ -1727,6 +1727,7 @@ async def mark_workers_callback(update: Update, context: ContextTypes.DEFAULT_TY
         else:
             # Предупреждение до подтверждения выбора, если дата уже отмечена где-либо.
             async with aiosqlite.connect(DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
                 async with db.execute("""SELECT b.name AS brigade_name, o.name AS object_name, wl.days
                                        FROM work_logs wl JOIN workers wx ON wx.id=wl.worker_id
                                        JOIN objects o ON o.id=wl.object_id JOIN brigades b ON b.id=o.brigade_id
