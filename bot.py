@@ -1362,8 +1362,10 @@ async def object_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         prefix = "✅ " if obj["id"] == selected["id"] else ""
         buttons.append([InlineKeyboardButton(f"{prefix}{obj['name']}", callback_data=f"obj_select_{obj['id']}")])
     if is_admin(update.effective_user.id, context):
-        if (selected.get("work_type") or "profit") != "daily":
-            buttons.append([InlineKeyboardButton("💰 Указать/изменить сумму", callback_data="obj_set_sum")])
+        # Сумму договора можно задавать для любого типа объекта, включая «илтан».
+        buttons.append([InlineKeyboardButton("💰 Указать/изменить сумму", callback_data="obj_set_sum")])
+        # Проценты и дневные ставки работников доступны из меню объекта напрямую.
+        buttons.append([InlineKeyboardButton("👷 Изменить ставки и проценты", callback_data="w_edit")])
     buttons.append([InlineKeyboardButton("📋 Инфо об объекте", callback_data="obj_info")])
     buttons.append([InlineKeyboardButton("📚 Архив закрытых объектов", callback_data="obj_archive")])
     if is_admin(update.effective_user.id, context):
@@ -1564,7 +1566,8 @@ async def start_set_sum(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     await query.answer()
     await query.message.reply_text(
-        "Введите сумму объекта (только число):",
+        "Введите сумму договора для выбранного объекта (в вонах, только целое число).\n"
+        "Текущие начисления и выплаты работников не изменятся:",
         reply_markup=ReplyKeyboardMarkup([[KeyboardButton("❌ Отмена")]], resize_keyboard=True)
     )
     return OBJ_SUM
