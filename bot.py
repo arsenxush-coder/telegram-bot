@@ -1313,8 +1313,28 @@ async def switch_brigade_menu(update: Update, context: ContextTypes.DEFAULT_TYPE
                 marks=",".join("?" for _ in allowed)
                 async with db.execute(f"""SELECT b.id,b.name FROM brigades b WHERE b.id IN ({marks}) AND EXISTS(
                     SELECT 1 FROM objects o WHERE o.brigade_id=b.id AND o.status='open') ORDER BY b.id""",allowed) as cur:rows=await cur.fetchall()
-    if len(rows)<2:
-        await update.message.reply_text("Доступна только одна активная бригада. Закрытые объекты находятся в «📚 История объектов».");return
+    if len(rows)==0:
+        await update.message.reply_text("Нет доступных бригад с открытыми объектами. Закрытые объекты находятся в «📚 История объектов».")
+        return
+    if len(rows)==1:
+        # Если текущая бригада закрыта, а открытая бригада осталась одна,
+        # автоматически переключаем пользователя на неё.
+        only_bid=int(rows[0]["id"])
+        current_bid=get_user_brigade_id(uid,context)
+        if int(current_bid)!=only_bid:
+            context.user_data["active_brigade_id"]=only_bid
+            ACTIVE_BRIGADE_BY_USER[uid]=only_bid
+            context.user_data.pop("selected_object_id",None)
+            await update.message.reply_text(
+                f"✅ Автоматически переключено на единственную активную бригаду: <b>{escape(rows[0]['name'])}</b>",
+                parse_mode="HTML",reply_markup=main_keyboard(uid)
+            )
+        else:
+            await update.message.reply_text(
+                f"Сейчас выбрана единственная активная бригада: <b>{escape(rows[0]['name'])}</b>. Закрытые объекты находятся в «📚 История объектов».",
+                parse_mode="HTML"
+            )
+        return
     kb=InlineKeyboardMarkup([[InlineKeyboardButton(r["name"],callback_data=f"swbrig_{r['id']}")] for r in rows])
     name=await get_brigade_name(get_user_brigade_id(uid,context))
     await update.message.reply_text(f"Сейчас выбрана бригада: <b>{name}</b>\nВыберите другую активную бригаду:",reply_markup=kb,parse_mode="HTML")
