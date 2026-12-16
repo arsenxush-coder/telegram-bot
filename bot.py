@@ -1554,7 +1554,7 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🔒 Закрыть объект", callback_data="obj_close_yes")],
             [InlineKeyboardButton("❌ Нет", callback_data="obj_close_no")],
         ])
-        await query.message.reply_text(prefix + f"Закрыть объект «{escape(str(obj['name']))»}? ",
+        await query.message.reply_text(prefix + f"Закрыть объект «{escape(str(obj['name']))}»? ",
                                        parse_mode="HTML", reply_markup=kb)
         return
 
