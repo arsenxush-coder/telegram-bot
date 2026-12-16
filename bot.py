@@ -1535,18 +1535,26 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         remaining = remaining_to_receive(int(obj["total_sum"] or 0), received, expenses)
         warnings = []
         if unpaid:
-            warnings.append("<b>Работникам ещё нужно выплатить:</b>\n" + "\n".join(
-                f"• {escape(name)} — {amount:,} ₩" for name, amount in unpaid))
+            debt_text = "\n".join(f"• {escape(name)} — {amount:,} ₩" for name, amount in unpaid)
+            await query.message.reply_text(
+                f"⛔ <b>Нельзя закрыть объект «{escape(str(obj['name']))}».</b>\n\n"
+                "<b>Есть непогашенные долги работникам:</b>\n" + debt_text +
+                "\n\nСначала откройте раздел «Авансы / выплаты», проведите каждому полный расчёт, "
+                "затем повторите закрытие объекта. Рабочие дни и начисления сохранены.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Понятно", callback_data="obj_close_no")]])
+            )
+            return
         if remaining > 0:
             warnings.append(f"<b>Заказчик ещё должен:</b> {remaining:,} ₩")
         elif remaining < 0:
             warnings.append(f"⚠️ Зачтено сверх договора: {abs(remaining):,} ₩")
-        prefix = ("⚠️ <b>Перед закрытием проверьте:</b>\n" + "\n\n".join(warnings) + "\n\n") if warnings else "Все текущие расчёты выглядят завершёнными.\n\n"
+        prefix = ("⚠️ <b>Перед закрытием проверьте:</b>\n" + "\n\n".join(warnings) + "\n\n") if warnings else "Все текущие расчёты работников завершены.\n\n"
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔒 Закрыть объект всё равно", callback_data="obj_close_yes")],
+            [InlineKeyboardButton("🔒 Закрыть объект", callback_data="obj_close_yes")],
             [InlineKeyboardButton("❌ Нет", callback_data="obj_close_no")],
         ])
-        await query.message.reply_text(prefix + f"Закрыть объект «{escape(str(obj['name']))}»? Закрытие не удалит историю и не выплатит долги автоматически.",
+        await query.message.reply_text(prefix + f"Закрыть объект «{escape(str(obj['name']))»}? ",
                                        parse_mode="HTML", reply_markup=kb)
         return
 
@@ -1560,6 +1568,24 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text("Нет активного объекта.")
             return
         brigade_id = get_user_brigade_id(update.effective_user.id, context)
+        # Повторная проверка непосредственно перед закрытием защищает от старых
+        # подтверждений и изменений баланса после показа предупреждения.
+        workers = await get_workers(brigade_id, active_only=False)
+        outstanding = []
+        async with aiosqlite.connect(DB_PATH) as db:
+            for worker in workers:
+                info = await calculate_worker_object_balance(db, int(worker["id"]), int(obj["id"]))
+                if info and int(info["balance"]) > 0:
+                    outstanding.append((str(worker["name"]), int(info["balance"])))
+        if outstanding:
+            debt_text = "\n".join(f"• {escape(name)} — {amount:,} ₩" for name, amount in outstanding)
+            await query.message.reply_text(
+                f"⛔ <b>Объект «{escape(str(obj['name']))}» не закрыт.</b>\n\n"
+                "<b>Остались долги работникам:</b>\n" + debt_text +
+                "\n\nСначала проведите полный расчёт в разделе «Авансы / выплаты».",
+                parse_mode="HTML"
+            )
+            return
         report = await generate_report(obj["id"], brigade_id)
         async with aiosqlite.connect(DB_PATH) as db:
             closed_at = korea_timestamp()
