@@ -1524,7 +1524,17 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         workers = await get_workers(brigade_id, active_only=False)
         unpaid = []
         async with aiosqlite.connect(DB_PATH) as db:
+            # Дубликаты карточек одного работника: полный расчёт на одной карточке
+            # закрывает расчёт этого человека по объекту, не создавая повторный долг.
+            async with db.execute("""SELECT w.name FROM worker_settlements s
+                                     JOIN workers w ON w.id=s.worker_id
+                                     WHERE s.object_id=? AND w.brigade_id=?""",
+                                  (int(obj["id"]), int(brigade_id))) as cur:
+                settled_names = {" ".join(str(r[0] or "").casefold().split()) for r in await cur.fetchall()}
             for worker in workers:
+                normalized_name = " ".join(str(worker["name"] or "").casefold().split())
+                if normalized_name in settled_names:
+                    continue
                 info = await calculate_worker_object_balance(db, int(worker["id"]), int(obj["id"]))
                 if info and int(info["balance"]) > 0:
                     unpaid.append((str(worker["name"]), int(info["balance"])))
@@ -1573,7 +1583,16 @@ async def obj_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         workers = await get_workers(brigade_id, active_only=False)
         outstanding = []
         async with aiosqlite.connect(DB_PATH) as db:
+            # Учитываем полный расчёт по любой из объединённых карточек работника.
+            async with db.execute("""SELECT w.name FROM worker_settlements s
+                                     JOIN workers w ON w.id=s.worker_id
+                                     WHERE s.object_id=? AND w.brigade_id=?""",
+                                  (int(obj["id"]), int(brigade_id))) as cur:
+                settled_names = {" ".join(str(r[0] or "").casefold().split()) for r in await cur.fetchall()}
             for worker in workers:
+                normalized_name = " ".join(str(worker["name"] or "").casefold().split())
+                if normalized_name in settled_names:
+                    continue
                 info = await calculate_worker_object_balance(db, int(worker["id"]), int(obj["id"]))
                 if info and int(info["balance"]) > 0:
                     outstanding.append((str(worker["name"]), int(info["balance"])))
