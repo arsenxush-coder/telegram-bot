@@ -955,7 +955,8 @@ async def create_monthly_snapshot(month: str):
 
             async with db.execute("""SELECT COALESCE(SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate) + wl.overtime_hours*?),0)
                                    FROM work_logs wl JOIN workers w ON w.id=wl.worker_id
-                                   WHERE wl.object_id=? AND wl.work_date<=?""", (ot_rate, oid, end_date)) as cur:
+                                   WHERE wl.worker_id=? AND wl.object_id=? AND wl.work_date<=?""",
+                                  (ot_rate, wid, oid, end_date)) as cur:
                 cumulative_wages = int(float((await cur.fetchone())[0] or 0))
             async with db.execute("""SELECT COALESCE(SUM(amount),0) FROM expenses
                                    WHERE object_id=? AND substr(created_at,1,10)<=?""", (oid, end_date)) as cur:
@@ -989,10 +990,23 @@ async def create_monthly_snapshot(month: str):
 
             if not (month_days or month_hours or month_wage or month_share or month_paid or cumulative_balance):
                 continue
-            await db.execute("""INSERT OR IGNORE INTO monthly_worker_stats
+            await db.execute("""INSERT INTO monthly_worker_stats
                 (month,worker_id,object_id,brigade_id,worker_name,object_name,brigade_name,
                  days,overtime_hours,wage,profit_share,cumulative_profit_share,paid,cumulative_balance,recorded_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(month,worker_id,object_id) DO UPDATE SET
+                    brigade_id=excluded.brigade_id,
+                    worker_name=excluded.worker_name,
+                    object_name=excluded.object_name,
+                    brigade_name=excluded.brigade_name,
+                    days=excluded.days,
+                    overtime_hours=excluded.overtime_hours,
+                    wage=excluded.wage,
+                    profit_share=excluded.profit_share,
+                    cumulative_profit_share=excluded.cumulative_profit_share,
+                    paid=excluded.paid,
+                    cumulative_balance=excluded.cumulative_balance,
+                    recorded_at=excluded.recorded_at""",
                 (month,wid,oid,int(row["brigade_id"]),row["worker_name"],row["object_name"],row["brigade_name"],
                  month_days,month_hours,month_wage,month_share,cumulative_share,month_paid,cumulative_balance,korea_timestamp()))
         await db.commit()
