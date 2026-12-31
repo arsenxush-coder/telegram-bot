@@ -271,6 +271,11 @@ async def init_db():
                 closed_by INTEGER NOT NULL
             );
         """)
+        # Исправляем только кэшируемые остатки в отчётах по закрытым объектам.
+        # Начисления, рабочие дни и реальные записи выплат остаются без изменений.
+        await db.execute("""UPDATE monthly_worker_stats
+                            SET cumulative_balance=0
+                            WHERE object_id IN (SELECT id FROM objects WHERE status='closed')""")
         # Миграция user_access: раньше один Telegram ID мог состоять только в одной бригаде.
         # Пересоздаём таблицу с составным ключом, сохраняя все существующие назначения.
         async with db.execute("PRAGMA table_info(user_access)") as cur:
@@ -646,7 +651,7 @@ async def calculate_worker_object_balance(db, worker_id: int, object_id: int):
     """Возвращает начисления, авансы и остаток конкретного работника на конкретном объекте."""
     db.row_factory = aiosqlite.Row
     async with db.execute("""SELECT w.id,w.name,w.daily_rate,w.percent,w.brigade_id,
-                                  o.name AS object_name,o.total_sum,o.work_type,o.status,
+                                  o.name AS object_name,o.total_sum,o.work_type,o.status AS object_status,o.status,
                                   b.name AS brigade_name
                            FROM workers w JOIN objects o ON o.id=? AND o.brigade_id=w.brigade_id
                            JOIN brigades b ON b.id=w.brigade_id WHERE w.id=?""", (object_id, worker_id)) as cur:
@@ -986,7 +991,12 @@ async def create_monthly_snapshot(month: str):
                 prior_share = int(baseline[0] or 0) if baseline else 0
             month_share = cumulative_share - prior_share
             cumulative_wage_all = int(cumulative_wages)
-            cumulative_balance = cumulative_wage_all + cumulative_share - cumulative_paid
+            # По закрытым объектам расчёты завершены: не показываем фиктивный долг
+            # в сохранённых месячных сводках. Финансовые операции не изменяются.
+            cumulative_balance = (
+                0 if str(row.get("object_status") or "").lower() == "closed"
+                else cumulative_wage_all + cumulative_share - cumulative_paid
+            )
 
             if not (month_days or month_hours or month_wage or month_share or month_paid or cumulative_balance):
                 continue
