@@ -651,7 +651,7 @@ async def calculate_worker_object_balance(db, worker_id: int, object_id: int):
     """Возвращает начисления, авансы и остаток конкретного работника на конкретном объекте."""
     db.row_factory = aiosqlite.Row
     async with db.execute("""SELECT w.id,w.name,w.daily_rate,w.percent,w.brigade_id,
-                                  o.name AS object_name,o.total_sum,o.work_type,o.status AS object_status,o.status,
+                                  o.name AS object_name,o.total_sum,o.work_type,o.status AS object_status,o.status AS object_status,o.status,
                                   b.name AS brigade_name
                            FROM workers w JOIN objects o ON o.id=? AND o.brigade_id=w.brigade_id
                            JOIN brigades b ON b.id=w.brigade_id WHERE w.id=?""", (object_id, worker_id)) as cur:
@@ -969,7 +969,14 @@ async def create_monthly_snapshot(month: str):
             if (row["work_type"] or "profit") == "daily" or float(row["percent"] or 0) <= 0:
                 cumulative_share = 0
             else:
-                cumulative_profit = int(row["total_sum"] or 0) - cumulative_wages - cumulative_expenses
+                # Доля прибыли рассчитывается от прибыли всего объекта:
+                # вычитаем зарплаты всех работников, а не только текущего worker_id.
+                async with db.execute("""SELECT COALESCE(SUM(wl.days*COALESCE(wl.daily_rate,w.daily_rate) + wl.overtime_hours*?),0)
+                                       FROM work_logs wl JOIN workers w ON w.id=wl.worker_id
+                                       WHERE wl.object_id=? AND wl.work_date<=?""",
+                                      (ot_rate, oid, end_date)) as cur:
+                    cumulative_object_wages = int(float((await cur.fetchone())[0] or 0))
+                cumulative_profit = int(row["total_sum"] or 0) - cumulative_object_wages - cumulative_expenses
                 cumulative_share = int(max(cumulative_profit, 0) * float(row["percent"]) / 100)
 
             async with db.execute("""SELECT COALESCE(SUM(amount),0) FROM advances
